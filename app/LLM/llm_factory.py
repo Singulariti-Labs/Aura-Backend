@@ -1,7 +1,8 @@
 from dotenv import load_dotenv
-from typing import Optional, List, Union, Dict, Any
+from typing import Awaitable, Callable, Optional, List, Union, Dict, Any
 import asyncio
 from functools import partial
+import logging
 from langchain_openai.chat_models.base import ChatOpenAI
 from langchain_anthropic import ChatAnthropic
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -84,6 +85,9 @@ from datetime import datetime
 
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
+AuraIterationCallback = Callable[[Dict[str, Any]], Awaitable[None]]
 
 class LLMFactory():
     """
@@ -613,6 +617,7 @@ class LLMFactory():
             compression_id: Optional[str] = None,
             openai_api_mode: Optional[OpenAIApiMode] = None,
             reasoning_effort: Optional[str] = None,
+            iteration_callback: Optional[AuraIterationCallback] = None,
         ) -> Dict[str, Any]:
         """Run Aura's lightweight native model-and-tool orchestration loop.
 
@@ -908,6 +913,29 @@ class LLMFactory():
             finish_reason = str(parsed.get("finish_reason") or "").lower()
             if finish_reason in {"max_tokens", "max_token", "length"}:
                 raise MaxOutputTokenLimitError(details=details, usage=usage)
+
+            if iteration_callback is not None:
+                try:
+                    await iteration_callback(
+                        {
+                            "iteration": iteration,
+                            "text": parsed.get("text") or "",
+                            "has_tool_calls": bool(tool_calls),
+                            "tool_names": [
+                                str(tool_call.get("name") or "")
+                                for tool_call in tool_calls
+                            ],
+                            "finish_reason": parsed.get("finish_reason"),
+                        }
+                    )
+                except Exception:
+                    # Realtime voice is an optional output transport. It must
+                    # never fail, retry, or duplicate the Aura model/tool loop.
+                    logger.exception(
+                        "Aura iteration callback failed task_id=%s iteration=%s",
+                        resolved_task_id,
+                        iteration,
+                    )
 
             assistant_message = await context_manager.record_assistant(
                 parsed["message"]

@@ -42,6 +42,7 @@ from app.Tools.create_memory import CreateMemoryTool
 from app.Tools.memory_update import MemoryUpdateTool
 from app.Tools.read_memory import ReadMemoryTool
 from app.Tools.computer_use import ComputerUseTool
+from app.Tools.worker_agent import WorkerAgentTool
 
 if TYPE_CHECKING:
     from app.Agents.supervisor import SupervisorAgent
@@ -51,7 +52,7 @@ class Tools():
     This class encapsulates tool setup logic and exposes them in a format compatible
     with LangChain's tool interface.
     """
-    def __init__(self, llm: BaseChatModel, memory: Memory, task_id: str, chat_id: str, system_info: Optional[SystemInfo] = None, aura_config: Optional[AuraConfig] = None, history: List[Dict] = [], llm_provider: Optional[str] = None, dbpool: Optional[Pool] = None, user_id: Optional[str] = None, rate_limit_loop: Optional[Any] = None, credential_source: str = "platform"):
+    def __init__(self, llm: BaseChatModel, memory: Memory, task_id: str, chat_id: str, system_info: Optional[SystemInfo] = None, aura_config: Optional[AuraConfig] = None, history: Optional[List[Dict]] = None, llm_provider: Optional[str] = None, dbpool: Optional[Pool] = None, user_id: Optional[str] = None, rate_limit_loop: Optional[Any] = None, credential_source: str = "platform", openai_api_mode: Optional[str] = None, reasoning_effort: Optional[str] = None, attached_files: Optional[List[Dict]] = None, attached_images: Optional[List[Dict]] = None, screenshot: Optional[Any] = None, max_tokens: int = 128000):
         """
         Initializes the Tools manager with an LLM and memory.
 
@@ -69,12 +70,18 @@ class Tools():
         self.chat_id = chat_id
         self.system_info = system_info
         self.aura_config = aura_config
-        self.history = history
+        self.history = list(history or [])
         self.llm_provider = llm_provider
         self.dbpool = dbpool
         self.user_id = user_id
         self.rate_limit_loop = rate_limit_loop
         self.credential_source = credential_source
+        self.openai_api_mode = openai_api_mode
+        self.reasoning_effort = reasoning_effort
+        self.attached_files = list(attached_files or [])
+        self.attached_images = list(attached_images or [])
+        self.screenshot = screenshot
+        self.max_tokens = max_tokens
         self.connector_tools = build_connector_tools(user_id)
 
          # Import at runtime to break the cycle
@@ -118,6 +125,27 @@ class Tools():
         self.memory_update_tool = MemoryUpdateTool(llm=self.llm, memory=self.memory, task_id=self.task_id, chat_id=self.chat_id)
         self.read_memory_tool = ReadMemoryTool(llm=self.llm, memory=self.memory, task_id=self.task_id, chat_id=self.chat_id)
         self.computer_use_tool = ComputerUseTool(llm=self.llm, memory=self.memory, task_id=self.task_id, chat_id=self.chat_id)
+        self.worker_agent_tool = WorkerAgentTool(
+            llm=self.llm,
+            tools=self,
+            memory=self.memory,
+            task_id=self.task_id,
+            chat_id=self.chat_id,
+            system_info=self.system_info,
+            aura_config=self.aura_config,
+            history=self.history,
+            llm_provider=self.llm_provider,
+            dbpool=self.dbpool,
+            user_id=self.user_id,
+            rate_limit_loop=self.rate_limit_loop,
+            credential_source=self.credential_source,
+            openai_api_mode=self.openai_api_mode,
+            reasoning_effort=self.reasoning_effort,
+            attached_files=self.attached_files,
+            attached_images=self.attached_images,
+            screenshot=self.screenshot,
+            max_tokens=self.max_tokens,
+        )
 
     
     def get_agent_tools(self):
@@ -132,6 +160,38 @@ class Tools():
             self.supervisor_tool.to_tool()
         ]
         return tools
+
+    def get_conversation_tools(self):
+        """Return the small, safe tool set exposed to conversational Aura.
+
+        This layer can answer directly or perform short read-only lookups. Any
+        mutation or multi-step execution must cross the explicit worker_agent
+        delegation boundary.
+        """
+
+        return [
+            self.web_search_tool.to_tool(),
+            self.grep_tool.to_tool(),
+            self.ls_tool.to_tool(),
+            self.glob_tool.to_tool(),
+            self.get_app_context_tool.to_tool(),
+            self.read_file_tool.to_tool(),
+            self.screenshot_tool.to_tool(),
+            self.browser_navigate_tool.to_tool(),
+            self.browser_snapshot_tool.to_tool(),
+            self.browser_get_images_tool.to_tool(),
+            self.browser_vision_tool.to_tool(),
+            self.read_memory_tool.to_tool(),
+            self.worker_agent_tool.to_tool(),
+        ]
+
+    def get_worker_tools(self):
+        """Return all execution tools available to the delegated worker.
+
+        worker_agent is intentionally absent to prevent recursive delegation.
+        """
+
+        return self.get_supervisor_tools()
     
     def get_supervisor_tools(self):
         """

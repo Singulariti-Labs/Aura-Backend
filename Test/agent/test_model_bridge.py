@@ -249,6 +249,7 @@ class AuraInvokerTests(unittest.IsolatedAsyncioTestCase):
             args_schema=WeatherInput,
         )
         factory = LLMFactory(memory=Memory())
+        iteration_callback = AsyncMock()
 
         result = await factory.aura_invoker(
             system_prompt="Use tools when needed.",
@@ -258,6 +259,7 @@ class AuraInvokerTests(unittest.IsolatedAsyncioTestCase):
             agent_type="aura",
             tools=[tool],
             history=[],
+            iteration_callback=iteration_callback,
         )
 
         self.assertEqual(result["output"], "Paris is 18C.")
@@ -273,6 +275,16 @@ class AuraInvokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             any(message.tool_calls for message in factory.memory.messages)
         )
+        self.assertEqual(iteration_callback.await_count, 2)
+        first_iteration = iteration_callback.await_args_list[0].args[0]
+        final_iteration = iteration_callback.await_args_list[1].args[0]
+        self.assertEqual(first_iteration["iteration"], 0)
+        self.assertEqual(first_iteration["text"], "I will check.")
+        self.assertTrue(first_iteration["has_tool_calls"])
+        self.assertEqual(first_iteration["tool_names"], ["weather"])
+        self.assertEqual(final_iteration["iteration"], 1)
+        self.assertEqual(final_iteration["text"], "Paris is 18C.")
+        self.assertFalse(final_iteration["has_tool_calls"])
 
     async def test_openai_responses_tool_loop_preserves_reasoning_items(self):
         first_response = SimpleNamespace(

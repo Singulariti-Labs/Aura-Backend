@@ -21,6 +21,7 @@ from app.DB.Queries.agent_event import create_agent_event
 from app.Agents.context_agent import ContextAgent
 from app.Prompts.aura_new import buildAuraSystemPrompt
 from app.helper import update_memory
+from app.RealtimeVoice import create_realtime_voice_pipeline
 
 import asyncio
 import json
@@ -101,7 +102,7 @@ class Agent(BaseAgent):
         self.aura_config = aura_config or AuraConfig()
         # Runtime-bound tools must use the scheduler's operation ID. For normal
         # tasks this equals task_id; standalone compression uses compression_id.
-        self.tools = Tools(llm=self.llm, memory=self.memory, task_id=self.runtime_task_id, chat_id=self.chat_id, system_info=self.system_info, aura_config=aura_config, history=self.history, llm_provider=self.llm_provider, dbpool=self.dbpool, user_id=self.user_id, rate_limit_loop=self.rate_limit_loop, credential_source=self.credential_source)
+        self.tools = Tools(llm=self.llm, memory=self.memory, task_id=self.runtime_task_id, chat_id=self.chat_id, system_info=self.system_info, aura_config=aura_config, history=self.history, llm_provider=self.llm_provider, dbpool=self.dbpool, user_id=self.user_id, rate_limit_loop=self.rate_limit_loop, credential_source=self.credential_source, openai_api_mode=self.llm_config.openai_api_mode, reasoning_effort=self.llm_config.reasoning_effort, attached_files=attached_files, attached_images=attached_images, screenshot=self.screenshot, max_tokens=self.max_tokens)
         self.payload = payload
         self.attached_files = attached_files
         self.attached_images = attached_images
@@ -129,6 +130,7 @@ class Agent(BaseAgent):
             compression_only = bool(
                 self.payload.get("_force_preflight_compression", False)
             )
+            voice_pipeline = None
 
             # Notify client present inside Main Agent
             if not compression_only:
@@ -210,8 +212,9 @@ class Agent(BaseAgent):
 
                 else:
                     # Calling Aura Agent
-                    # Get all the tools for the Aura
-                    tools = self.tools.get_supervisor_tools()
+                    # Conversational Aura receives only fast/read-only tools and
+                    # delegates complex execution to worker_agent.
+                    tools = self.tools.get_conversation_tools()
 
                     prompt = buildAuraSystemPrompt(
                         system_info=self.system_info,
@@ -220,6 +223,19 @@ class Agent(BaseAgent):
                         task_id=self.task_id,
                         config=self.aura_config,
                     )
+
+                    if not compression_only:
+                        request_voice = self.payload.get("voice")
+                        request_voice_enabled = not (
+                            isinstance(request_voice, dict)
+                            and request_voice.get("enabled") is False
+                        )
+                        voice_pipeline = await create_realtime_voice_pipeline(
+                            websocket=self.websocket,
+                            task_id=self.task_id,
+                            chat_id=self.chat_id,
+                            request_enabled=request_voice_enabled,
+                        )
 
                     result = None
                     # result = await self.llm_factory.aura_executor(
@@ -265,6 +281,11 @@ class Agent(BaseAgent):
                         ),
                         openai_api_mode=self.llm_config.openai_api_mode,
                         reasoning_effort=self.llm_config.reasoning_effort,
+                        iteration_callback=(
+                            voice_pipeline.handle_iteration
+                            if voice_pipeline is not None
+                            else None
+                        ),
                     )
 
                     final_result = None
@@ -304,6 +325,9 @@ class Agent(BaseAgent):
                             memory=self.memory,
                         )
 
+                    if voice_pipeline is not None:
+                        await voice_pipeline.close()
+
                 # SEND_STATUS_TO_CLIENT - Aura Run Completed
                 print(f"\n\n----- AGENT RUN FINISHED -----\n\n")
 
@@ -320,8 +344,14 @@ class Agent(BaseAgent):
                         }
                     )
                 return result
-            
+
+            except asyncio.CancelledError:
+                if voice_pipeline is not None:
+                    await voice_pipeline.abort()
+                raise
             except Exception as e:
+                if voice_pipeline is not None:
+                    await voice_pipeline.abort()
                 # This catches errors that happen inside the try block (like tool execution)
                 raise RuntimeError(
                     f"Error while calling Agent: {str(e)}"
