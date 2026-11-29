@@ -10,10 +10,13 @@ Worker Agent.
 Aura continues to use complete, non-streaming LLM iterations. After each
 iteration, `LLMFactory.aura_invoker` emits structural metadata to the pipeline:
 
-- First iteration with tool calls: speak its text as `opening`.
-- First iteration with tool calls but no text: speak the configured fallback.
+- First iteration with tool calls: speak its tagged text as `opening`.
 - Any later iteration with tool calls: silent, even when it contains text.
-- Any tool-free iteration: speak it as `final`.
+- First tool-free reply (including direct chat): speak its tagged text as `final`.
+
+TTS uses the first `<aura_voice_response>...</aura_voice_response>` block
+and ignores later blocks in the same message. A missing, empty, or malformed
+first block produces no audio.
 
 Tool requests, tool results, Worker Agent output, status events, internal
 reasoning, and context events never enter this pipeline.

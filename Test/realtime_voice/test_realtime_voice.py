@@ -13,7 +13,7 @@ from app.RealtimeVoice.pipeline import (
     create_realtime_voice_pipeline,
 )
 from app.RealtimeVoice.protocol import RealtimeVoiceProtocol
-from app.RealtimeVoice.text import chunk_speech_text, normalize_speech_text
+from app.RealtimeVoice.text import chunk_speech_text, extract_speech_text
 
 
 class FakeWebSocket:
@@ -43,7 +43,6 @@ def voice_settings(**overrides):
         "open_timeout_seconds": 10.0,
         "generation_timeout_seconds": 120.0,
         "max_websocket_message_bytes": 4 * 1024 * 1024,
-        "opening_fallback": "I'll start working on that now.",
     }
     values.update(overrides)
     return RealtimeVoiceSettings(**values)
@@ -106,14 +105,30 @@ class RealtimeVoiceConfigurationTests(unittest.TestCase):
 
 class RealtimeVoiceTextTests(unittest.TestCase):
     def test_normalization_keeps_chat_only_content_out_of_speech(self):
-        text = normalize_speech_text(
-            "See [the guide](https://example.com). ```python\nsecret = 1\n```",
+        text = extract_speech_text(
+            "<aura_voice_response>See [the guide](https://example.com). "
+            "```python\nsecret = 1\n```</aura_voice_response>",
             max_chars=500,
         )
-        self.assertIn("See the guide", text)
-        self.assertIn("Code is available in the chat", text)
-        self.assertNotIn("https://", text)
-        self.assertNotIn("secret = 1", text)
+        self.assertEqual(text, "See the guide.")
+
+    def test_missing_empty_or_malformed_first_block_is_silent(self):
+        opening = "<aura_voice_response>"
+        closing = "</aura_voice_response>"
+        for text in (
+            "Display only", opening + "unfinished", "missing opening" + closing,
+            closing + "reversed" + opening, opening + "\n " + closing,
+            opening * 2 + "nested" + closing * 2,
+            opening + closing + opening + "later speech" + closing,
+            "```xml\n" + opening + "example" + closing + "\n```",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(extract_speech_text(text, max_chars=500), "")
+
+    def test_length_cap_adds_no_untagged_words(self):
+        self.assertEqual(extract_speech_text(
+            "<aura_voice_response>One two three</aura_voice_response>", max_chars=7
+        ), "One two")
 
     def test_complete_text_is_chunked_at_natural_boundaries(self):
         chunks = chunk_speech_text(
@@ -267,21 +282,25 @@ class RealtimeVoicePipelineTests(unittest.IsolatedAsyncioTestCase):
         await pipeline.handle_iteration(
             {
                 "iteration": 0,
-                "text": "I will check that now.",
+                "text": "Display only. <aura_voice_response>\nI will check that now.\n</aura_voice_response>",
                 "has_tool_calls": True,
             }
         )
         await pipeline.handle_iteration(
             {
                 "iteration": 1,
-                "text": "This intermediate text must remain silent.",
+                "text": "<aura_voice_response>This intermediate text must remain silent.</aura_voice_response>",
                 "has_tool_calls": True,
             }
         )
         await pipeline.handle_iteration(
             {
                 "iteration": 2,
-                "text": "Here is the complete answer.",
+                "text": (
+                    "<aura_voice_response>Here is the complete answer.</aura_voice_response>"
+                    " Display only. "
+                    "<aura_voice_response>A second summary.</aura_voice_response>"
+                ),
                 "has_tool_calls": False,
             }
         )
@@ -310,14 +329,14 @@ class RealtimeVoicePipelineTests(unittest.IsolatedAsyncioTestCase):
             [0, 1, 0, 1],
         )
 
-    async def test_tool_only_first_iteration_uses_safe_fallback(self):
+    async def test_untagged_opening_and_final_are_silent(self):
         websocket = FakeWebSocket()
         tts = FakeTTS()
         pipeline = RealtimeVoicePipeline(
             websocket=websocket,
             task_id="task-1",
             chat_id="chat-1",
-            settings=voice_settings(opening_fallback="Starting now."),
+            settings=voice_settings(),
             tts=tts,
         )
         await pipeline.start()
@@ -325,9 +344,13 @@ class RealtimeVoicePipelineTests(unittest.IsolatedAsyncioTestCase):
         await pipeline.handle_iteration(
             {"iteration": 0, "text": "", "has_tool_calls": True}
         )
+        await pipeline.handle_iteration(
+            {"iteration": 1, "text": "Written answer only.", "has_tool_calls": False}
+        )
         await pipeline.close()
 
-        self.assertEqual(tts.spoken, ["Starting now."])
+        self.assertEqual(tts.spoken, [])
+        self.assertEqual(websocket.messages, [])
 
 
 if __name__ == "__main__":

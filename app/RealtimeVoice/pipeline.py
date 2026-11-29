@@ -16,7 +16,7 @@ from app.RealtimeVoice.config import (
 )
 from app.RealtimeVoice.elevenlabs_tts import ElevenLabsRealtimeTTS
 from app.RealtimeVoice.protocol import RealtimeVoiceProtocol, SpeechPhase
-from app.RealtimeVoice.text import normalize_speech_text
+from app.RealtimeVoice.text import extract_speech_text
 
 
 logger = logging.getLogger(__name__)
@@ -74,8 +74,7 @@ class RealtimeVoicePipeline:
         """Classify one completed LLM iteration and queue approved speech.
 
         Expected event fields are ``iteration`` (zero-based), ``text``, and
-        ``has_tool_calls``. No text inspection is used to decide whether it may
-        be spoken.
+        ``has_tool_calls``. Only tagged speech in an eligible iteration is queued.
         """
 
         if self._closed:
@@ -87,9 +86,8 @@ class RealtimeVoicePipeline:
         if iteration == 0 and has_tool_calls:
             if self._opening_submitted:
                 return
-            text = raw_text or self.settings.opening_fallback
             self._opening_submitted = True
-            await self._submit(phase="opening", text=text)
+            await self._submit(phase="opening", text=raw_text)
             return
 
         if has_tool_calls:
@@ -103,7 +101,7 @@ class RealtimeVoicePipeline:
         await self._submit(phase="final", text=raw_text)
 
     async def _submit(self, *, phase: SpeechPhase, text: str) -> None:
-        normalized = normalize_speech_text(
+        normalized = extract_speech_text(
             text,
             max_chars=self.settings.max_text_chars,
         )

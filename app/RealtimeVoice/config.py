@@ -103,7 +103,6 @@ class RealtimeVoiceSettings:
     open_timeout_seconds: float
     generation_timeout_seconds: float
     max_websocket_message_bytes: int
-    opening_fallback: str
 
     @classmethod
     def from_env(cls) -> "RealtimeVoiceSettings":
@@ -169,15 +168,6 @@ class RealtimeVoiceSettings:
             allow_custom=allow_custom,
         )
 
-        opening_fallback = os.getenv(
-            "REALTIME_VOICE_OPENING_FALLBACK",
-            "I’ll start working on that now.",
-        ).strip()
-        if not opening_fallback or len(opening_fallback) > 240:
-            raise RealtimeVoiceConfigurationError(
-                "REALTIME_VOICE_OPENING_FALLBACK must contain 1 to 240 characters"
-            )
-
         return cls(
             enabled=enabled,
             elevenlabs_api_key=api_key,
@@ -220,5 +210,4 @@ class RealtimeVoiceSettings:
                 64 * 1024,
                 8 * 1024 * 1024,
             ),
-            opening_fallback=opening_fallback,
         )
