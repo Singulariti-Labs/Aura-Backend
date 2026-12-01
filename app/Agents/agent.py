@@ -281,11 +281,7 @@ class Agent(BaseAgent):
                         ),
                         openai_api_mode=self.llm_config.openai_api_mode,
                         reasoning_effort=self.llm_config.reasoning_effort,
-                        iteration_callback=(
-                            voice_pipeline.handle_iteration
-                            if voice_pipeline is not None
-                            else None
-                        ),
+                        voice_pipeline=voice_pipeline,
                     )
 
                     final_result = None

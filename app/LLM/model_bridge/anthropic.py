@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence
 
 from app.LLM.model_bridge.common import (
+    AssistantTextCallback,
     as_dict,
     is_remote_url,
     parse_data_url,
@@ -215,6 +216,7 @@ async def invoke_anthropic_messages(
     messages: List[Dict[str, Any]],
     tools: List[Dict[str, Any]],
     max_tokens: int,
+    on_text: Optional[AssistantTextCallback] = None,
 ) -> Any:
     """Invoke Anthropic's native asynchronous Messages API client."""
 
@@ -234,4 +236,10 @@ async def invoke_anthropic_messages(
     if tools:
         request["tools"] = tools
         request["tool_choice"] = {"type": "auto"}
-    return await client.messages.create(**request)
+    if on_text is None:
+        return await client.messages.create(**request)
+
+    async with client.messages.stream(**request) as stream:
+        async for delta in stream.text_stream:
+            on_text(delta)
+        return await stream.get_final_message()

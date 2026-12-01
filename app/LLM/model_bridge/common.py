@@ -5,7 +5,10 @@ from __future__ import annotations
 import copy
 import json
 import re
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+
+AssistantTextCallback = Callable[[str], None]
 
 
 DATA_URL_PATTERN = re.compile(

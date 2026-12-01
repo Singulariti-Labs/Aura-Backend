@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence
 
 from app.LLM.model_bridge.common import (
+    AssistantTextCallback,
     as_dict,
     parse_data_url,
     text_from_blocks,
@@ -475,6 +477,7 @@ async def invoke_openai_chat_completions(
     messages: List[Dict[str, Any]],
     tools: List[Dict[str, Any]],
     max_tokens: int,
+    on_text: Optional[AssistantTextCallback] = None,
 ) -> Any:
     """Invoke OpenAI's native asynchronous Chat Completions API client."""
 
@@ -497,7 +500,50 @@ async def invoke_openai_chat_completions(
                 "parallel_tool_calls": True,
             }
         )
-    return await client.chat.completions.create(**request)
+    if on_text is None:
+        return await client.chat.completions.create(**request)
+
+    stream = await client.chat.completions.create(
+        **request, stream=True, stream_options={"include_usage": True}
+    )
+    content = []
+    calls: Dict[int, Dict[str, Any]] = {}
+    finish_reason = usage = response_model = None
+    async with stream:
+        async for chunk in stream:
+            response_model = chunk.model or response_model
+            if chunk.usage is not None:
+                usage = chunk.usage
+            for choice in chunk.choices:
+                if choice.index != 0:
+                    continue
+                finish_reason = choice.finish_reason or finish_reason
+                delta = choice.delta
+                if delta.content:
+                    content.append(delta.content)
+                    on_text(delta.content)
+                for update in delta.tool_calls or []:
+                    call = calls.setdefault(update.index, {"function": {}})
+                    if update.id:
+                        call["id"] = update.id
+                    if update.type:
+                        call["type"] = update.type
+                    if update.function:
+                        function = call["function"]
+                        for key in ("name", "arguments"):
+                            fragment = getattr(update.function, key, None)
+                            if fragment:
+                                function[key] = function.get(key, "") + fragment
+    if finish_reason is None:
+        raise ValueError("OpenAI Chat Completions stream ended without a finish reason.")
+    message: Dict[str, Any] = {"role": "assistant", "content": "".join(content) or None}
+    if calls:
+        message["tool_calls"] = [calls[index] for index in sorted(calls)]
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason=finish_reason)],
+        usage=usage,
+        model=response_model,
+    )
 
 
 async def invoke_openai_responses(
@@ -509,6 +555,8 @@ async def invoke_openai_responses(
     tools: List[Dict[str, Any]],
     max_tokens: int,
     reasoning_effort: Optional[str] = None,
+    on_text: Optional[AssistantTextCallback] = None,
+    final_text_only: bool = False,
 ) -> Any:
     """Invoke OpenAI's native asynchronous Responses API client."""
 
@@ -536,4 +584,34 @@ async def invoke_openai_responses(
                 "parallel_tool_calls": True,
             }
         )
-    return await client.responses.create(**request)
+    if on_text is None:
+        return await client.responses.create(**request)
+
+    stream = await client.responses.create(**request, stream=True)
+    response = None
+    final_message_indices: set[int] = set()
+    tool_call_seen = False
+    async with stream:
+        async for event in stream:
+            if event.type == "response.output_text.delta":
+                if not final_text_only or event.output_index in final_message_indices:
+                    on_text(event.delta)
+            elif final_text_only and event.type == "response.output_item.added":
+                if event.item.type == "function_call":
+                    tool_call_seen = True
+                    final_message_indices.clear()
+                elif (
+                    not tool_call_seen
+                    and event.item.type == "message"
+                    and getattr(event.item, "phase", None) == "final_answer"
+                ):
+                    final_message_indices.add(event.output_index)
+            elif event.type in {"response.completed", "response.incomplete"}:
+                response = event.response
+            elif event.type in {"response.failed", "error"}:
+                error = event.response.error if event.type == "response.failed" else event
+                code = getattr(error, "code", None)
+                raise RuntimeError(f"OpenAI Responses stream failed: {code or 'unknown error'}.")
+    if response is None:
+        raise ValueError("OpenAI Responses stream ended without a final response.")
+    return response

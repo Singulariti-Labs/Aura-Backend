@@ -1,7 +1,14 @@
 from types import SimpleNamespace
+import asyncio
 import unittest
 import json
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
+
+from langchain_core.tools import StructuredTool
+from openai.types.chat import ChatCompletionChunk
+
+from app.LLM.llm_factory import LLMFactory
+from app.LLM.memory import Memory
 
 from app.RealtimeVoice.config import (
     RealtimeVoiceConfigurationError,
@@ -13,16 +20,19 @@ from app.RealtimeVoice.pipeline import (
     create_realtime_voice_pipeline,
 )
 from app.RealtimeVoice.protocol import RealtimeVoiceProtocol
-from app.RealtimeVoice.text import chunk_speech_text, extract_speech_text
+from app.RealtimeVoice.text import StreamingSpeechText, chunk_speech_text, extract_speech_text
 
 
 class FakeWebSocket:
     def __init__(self):
         self.state = SimpleNamespace()
         self.messages = []
+        self.first_audio = asyncio.Event()
 
     async def send_json(self, message):
         self.messages.append(message)
+        if message["payload"]["event"] == "audio.delta":
+            self.first_audio.set()
 
 
 def voice_settings(**overrides):
@@ -138,6 +148,43 @@ class RealtimeVoiceTextTests(unittest.TestCase):
         self.assertGreaterEqual(len(chunks), 2)
         self.assertEqual(" ".join(chunks), "First sentence. Second sentence. Third sentence.")
 
+    def test_streaming_parser_handles_arbitrary_tag_and_markdown_splits(self):
+        text = (
+            "Example ``<aura_voice_response>Inline only.</aura_voice_response>``. "
+            "```xml\n<aura_voice_response>Example only.</aura_voice_response>\n```"
+            " Unspoken <aura_voice_response>Ask Dr. Ali about 1.5 volts. "
+            "See [the guide](https://example.com). ```py\nprivate_code()\n``` "
+            "Keep the `CPU` cool. Last words</aura_voice_response> Written answer."
+            "<aura_voice_response>Ignore the second block.</aura_voice_response>"
+        )
+        expected = ["Ask Dr. Ali about 1.5 volts.", "See the guide.", "Keep the CPU cool.", "Last words"]
+        for size in (1, 2, 7, 29, len(text)):
+            with self.subTest(size=size):
+                parser = StreamingSpeechText(max_chars=500)
+                sentences = [
+                    sentence
+                    for start in range(0, len(text), size)
+                    for sentence in parser.feed(text[start:start + size])
+                ]
+                self.assertEqual(sentences, expected)
+                self.assertTrue(parser.closed)
+
+    def test_streaming_parser_holds_partial_sentences_and_bounds_transcript(self):
+        parser = StreamingSpeechText(max_chars=26)
+        self.assertEqual(parser.feed("<aura_voice_response>Fan speed is "), [])
+        self.assertEqual(parser.feed("normal. Check the "), ["Fan speed is normal."])
+        self.assertEqual(parser.feed("temperature</aura_voice_response>"), ["Check"])
+
+    def test_streaming_parser_disallows_nested_and_reversed_tags(self):
+        for text in (
+            "</aura_voice_response><aura_voice_response>Too late.",
+            "<aura_voice_response><aura_voice_response>Nested.</aura_voice_response>",
+        ):
+            with self.subTest(text=text):
+                parser = StreamingSpeechText(max_chars=500)
+                self.assertEqual(parser.feed(text), [])
+                self.assertTrue(parser.invalid)
+
 
 class RealtimeVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_audio_event_uses_task_scoped_aura_voice_type(self):
@@ -162,19 +209,27 @@ class RealtimeVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
 
 class FakeElevenLabsSocket:
     def __init__(self, incoming_messages):
-        self.incoming_messages = list(incoming_messages)
+        self.incoming_messages = asyncio.Queue()
+        self.after_close = list(incoming_messages)
         self.sent_messages = []
+        self.initialized = asyncio.Event()
 
     async def send(self, message):
-        self.sent_messages.append(json.loads(message))
+        payload = json.loads(message)
+        self.sent_messages.append(payload)
+        if "voices" in payload:
+            self.initialized.set()
+        elif payload.get("flush"):
+            self.incoming_messages.put_nowait({"audio": "YWJj"})
+        elif payload.get("close_socket"):
+            for response in self.after_close:
+                self.incoming_messages.put_nowait(response)
 
     def __aiter__(self):
         return self
 
     async def __anext__(self):
-        if not self.incoming_messages:
-            raise StopAsyncIteration
-        return json.dumps(self.incoming_messages.pop(0))
+        return json.dumps(await self.incoming_messages.get())
 
 
 class FakeElevenLabsConnection:
@@ -188,11 +243,24 @@ class FakeElevenLabsConnection:
         return False
 
 
+class FakeModelStream:
+    def __init__(self, chunks):
+        self.chunks = chunks
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        await self.chunks.aclose()
+
+    def __aiter__(self):
+        return self.chunks
+
+
 class ElevenLabsDialogueTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_uses_v4_text_to_dialogue_protocol(self):
         socket = FakeElevenLabsSocket(
             [
-                {"audio": "YWJj"},
                 {"is_final_audio_for_turn": True},
                 {"is_final": True},
             ]
@@ -250,6 +318,211 @@ class FakeTTS:
 
 
 class RealtimeVoicePipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_aura_streams_the_final_answer_after_tools_and_skips_intermediate_text(self):
+        websocket = FakeWebSocket()
+        socket = FakeElevenLabsSocket([{"is_final": True}])
+        pipeline = RealtimeVoicePipeline(
+            websocket=websocket, task_id="task-1", chat_id="chat-1",
+            settings=voice_settings(),
+        )
+        await pipeline.start()
+        self.addAsyncCleanup(pipeline.abort)
+
+        def event(event_type, **data):
+            return SimpleNamespace(type=event_type, **data)
+
+        def message(text, phase):
+            return {"type": "message", "role": "assistant", "phase": phase,
+                    "content": [{"type": "output_text", "text": text}]}
+
+        def completed(*output):
+            return event("response.completed", response=SimpleNamespace(
+                output=list(output), status="completed", model="gpt-5.6-luna",
+            ))
+
+        async def tool_turn(index, commentary=""):
+            call = {"type": "function_call", "name": "temperature", "arguments": "{}",
+                    "id": f"fc_{index}", "call_id": f"call_{index}"}
+            if commentary:
+                yield event("response.output_item.added", output_index=0,
+                            item=SimpleNamespace(type="message", phase="commentary"))
+                yield event("response.output_text.delta", output_index=0, delta=commentary)
+            yield event("response.output_item.added", output_index=1,
+                        item=SimpleNamespace(type="function_call"))
+            yield completed(message(commentary, "commentary"), call)
+
+        async def final_turn():
+            opening = "<aura_voice_response>Paris is mild today. "
+            tail = "It is twenty-three degrees.</aura_voice_response> Written answer."
+            yield event("response.output_item.added", output_index=0,
+                        item=SimpleNamespace(type="message", phase="final_answer"))
+            yield event("response.output_text.delta", output_index=0, delta=opening)
+            await asyncio.wait_for(websocket.first_audio.wait(), timeout=2)
+            yield event("response.output_text.delta", output_index=0, delta=tail)
+            yield completed(message(opening + tail, "final_answer"))
+
+        create = AsyncMock(side_effect=[
+            FakeModelStream(tool_turn(0)),
+            FakeModelStream(tool_turn(
+                1, "<aura_voice_response>This tool update must stay silent.</aura_voice_response>"
+            )),
+            FakeModelStream(final_turn()),
+        ])
+        llm = SimpleNamespace(
+            model_name="gpt-5.6-luna", max_tokens=1024,
+            root_async_client=SimpleNamespace(responses=SimpleNamespace(create=create)),
+        )
+        tool = StructuredTool.from_function(
+            name="temperature", description="Look up the temperature.",
+            func=lambda: {"temperature_c": 23},
+        )
+        with patch(
+            "app.RealtimeVoice.elevenlabs_tts.websockets.connect",
+            return_value=FakeElevenLabsConnection(socket),
+        ):
+            result = await LLMFactory(memory=Memory()).aura_invoker(
+                system_prompt="Use the voice block.", llm=llm, query="Temperature in Paris?",
+                llm_provider="openai", agent_type="aura", tools=[tool], history=[],
+                voice_pipeline=pipeline,
+            )
+            await asyncio.wait_for(pipeline.close(), timeout=2)
+
+        self.assertEqual(result["iterations"], 3)
+        self.assertTrue(all(call.kwargs.get("stream") for call in create.await_args_list))
+        voice_payloads = [frame["payload"] for frame in websocket.messages
+                          if frame["type"] == "aura_voice_response_stream"]
+        self.assertEqual(
+            [payload["phase"] for payload in voice_payloads if payload["event"] == "response.start"],
+            ["final"],
+        )
+        self.assertEqual(
+            voice_payloads[-1]["transcript"],
+            "Paris is mild today. It is twenty-three degrees.",
+        )
+
+    async def test_aura_streams_the_first_sentence_and_keeps_the_full_model_reply(self):
+        websocket = FakeWebSocket()
+        socket = FakeElevenLabsSocket([{"is_final": True}])
+        pipeline = RealtimeVoicePipeline(
+            websocket=websocket, task_id="task-1", chat_id="chat-1",
+            settings=voice_settings(),
+        )
+        await pipeline.start()
+        self.addAsyncCleanup(pipeline.abort)
+        opening = "<aura_voice_response>Your fan cools the CPU. "
+        tail = "Keep the vents clear.</aura_voice_response> Written answer."
+
+        def chunk(delta, finish_reason=None):
+            return ChatCompletionChunk.model_validate({
+                "id": "chunk-1", "model": "gpt-4.1", "created": 1,
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"content": delta},
+                             "finish_reason": finish_reason}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10}
+                         if finish_reason else None,
+            })
+
+        async def chunks():
+            yield chunk(opening)
+            await asyncio.wait_for(websocket.first_audio.wait(), timeout=2)
+            yield chunk(tail)
+            yield chunk(None, finish_reason="stop")
+
+        create = AsyncMock(return_value=FakeModelStream(chunks()))
+        llm = SimpleNamespace(
+            model_name="gpt-4.1", max_tokens=1024,
+            root_async_client=SimpleNamespace(chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create),
+            )),
+        )
+        with patch(
+            "app.RealtimeVoice.elevenlabs_tts.websockets.connect",
+            return_value=FakeElevenLabsConnection(socket),
+        ):
+            result = await LLMFactory(memory=Memory()).aura_invoker(
+                system_prompt="Use the voice block.", llm=llm, query="Why is the fan running?",
+                llm_provider="openai", agent_type="aura", tools=[], history=[],
+                voice_pipeline=pipeline,
+            )
+            await asyncio.wait_for(pipeline.close(), timeout=2)
+
+        self.assertTrue(create.await_args.kwargs["stream"])
+        self.assertEqual(result["output"], opening + tail)
+        self.assertEqual(result["usage"]["total_tokens"], 10)
+        self.assertEqual(
+            websocket.messages[-1]["payload"]["transcript"],
+            "Your fan cools the CPU. Keep the vents clear.",
+        )
+
+    async def test_audio_arrives_before_voice_close_tag_or_model_completion(self):
+        websocket = FakeWebSocket()
+        socket = FakeElevenLabsSocket([{"is_final": True}])
+        pipeline = RealtimeVoicePipeline(
+            websocket=websocket, task_id="task-1", chat_id="chat-1",
+            settings=voice_settings(),
+        )
+        await pipeline.start()
+        self.addAsyncCleanup(pipeline.abort)
+        with patch(
+            "app.RealtimeVoice.elevenlabs_tts.websockets.connect",
+            return_value=FakeElevenLabsConnection(socket),
+        ):
+            on_text = pipeline.start_iteration(iteration=0, can_call_tools=True)
+            self.assertIsNotNone(on_text)
+            await asyncio.wait_for(socket.initialized.wait(), timeout=2)
+            self.assertEqual(websocket.messages, [])
+            on_text("<aura_voi")
+            on_text("ce_response>Your fan speeds up")
+            self.assertEqual(len(socket.sent_messages), 1)
+            on_text(" when it gets hot. Check")
+            await asyncio.wait_for(websocket.first_audio.wait(), timeout=2)
+            self.assertEqual(socket.sent_messages[1]["inputs"][0]["text"],
+                             "Your fan speeds up when it gets hot. ")
+            self.assertTrue(socket.sent_messages[1]["flush"])
+            self.assertFalse(any(message.get("close_socket") for message in socket.sent_messages))
+            on_text(" the vents</aura_voice_")
+            on_text("response> Written answer only.")
+            await pipeline.handle_iteration({
+                "iteration": 0, "has_tool_calls": False,
+                "text": "<aura_voice_response>Your fan speeds up when it gets hot. "
+                        "Check the vents</aura_voice_response> Written answer only.",
+            })
+            await asyncio.wait_for(pipeline.close(), timeout=2)
+
+        self.assertEqual(socket.sent_messages[2]["inputs"][0]["text"], "Check the vents ")
+        self.assertEqual(socket.sent_messages[-1], {"close_socket": True})
+        payloads = [message["payload"] for message in websocket.messages]
+        self.assertEqual(
+            [payload["event"] for payload in payloads],
+            ["response.start", "audio.delta", "audio.done", "response.done"],
+        )
+        self.assertEqual(payloads[-1]["transcript"], "Your fan speeds up when it gets hot. Check the vents")
+        self.assertEqual(len({payload["response_id"] for payload in payloads}), 1)
+
+    async def test_missing_closing_tag_drops_tail_and_terminates_started_audio(self):
+        websocket = FakeWebSocket()
+        socket = FakeElevenLabsSocket([{"is_final": True}])
+        pipeline = RealtimeVoicePipeline(
+            websocket=websocket, task_id="task-1", chat_id="chat-1",
+            settings=voice_settings(),
+        )
+        await pipeline.start()
+        self.addAsyncCleanup(pipeline.abort)
+        with patch(
+            "app.RealtimeVoice.elevenlabs_tts.websockets.connect",
+            return_value=FakeElevenLabsConnection(socket),
+        ):
+            on_text = pipeline.start_iteration(iteration=0, can_call_tools=False)
+            self.assertIsNotNone(on_text)
+            text = "<aura_voice_response>The fan is running. Unfinished"
+            on_text(text)
+            await asyncio.wait_for(websocket.first_audio.wait(), timeout=2)
+            await pipeline.handle_iteration({"iteration": 0, "text": text, "has_tool_calls": False})
+            await asyncio.wait_for(pipeline.close(), timeout=2)
+
+        self.assertEqual(len(socket.sent_messages), 2)
+        self.assertEqual(websocket.messages[-1]["payload"]["event"], "response.error")
+
     async def test_request_can_explicitly_disable_voice(self):
         websocket = FakeWebSocket()
         with patch.dict(
@@ -286,6 +559,7 @@ class RealtimeVoicePipelineTests(unittest.IsolatedAsyncioTestCase):
                 "has_tool_calls": True,
             }
         )
+        self.assertIsNone(pipeline.start_iteration(iteration=1, can_call_tools=True))
         await pipeline.handle_iteration(
             {
                 "iteration": 1,

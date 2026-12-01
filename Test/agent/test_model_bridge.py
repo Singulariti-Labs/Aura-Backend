@@ -1,20 +1,30 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
+
+from google.genai import types as gemini_types
+from openai.types.chat import ChatCompletionChunk
 
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel
 
 from app.LLM.llm_factory import LLMFactory
 from app.LLM.memory import Memory
-from app.LLM.model_bridge.anthropic import anthropic_message_formater
+from app.LLM.model_bridge.anthropic import anthropic_message_formater, invoke_anthropic_messages
 from app.LLM.model_bridge.gemini import (
     DUMMY_THOUGHT_SIGNATURE,
     gemini_message_formater,
+    gemini_response_formater,
     gemini_tool_formater,
+    invoke_gemini_generate_content,
 )
-from app.LLM.model_bridge.openai import openai_message_formater
+from app.LLM.model_bridge.openai import (
+    invoke_openai_chat_completions,
+    invoke_openai_responses,
+    openai_message_formater,
+    openai_response_formater,
+)
 from app.Types.agent_types import LLMConfig
 
 
@@ -398,6 +408,130 @@ class AuraInvokerTests(unittest.IsolatedAsyncioTestCase):
             item for item in second_input if item.get("type") == "function_call_output"
         )
         self.assertEqual(tool_output["call_id"], "call_weather")
+
+
+class NativeSpeechStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_openai_chat_reassembles_tool_deltas_and_usage(self):
+        def chunk(choices, **metadata):
+            return ChatCompletionChunk.model_validate({
+                "id": "chunk-1", "model": "gpt-4.1", "created": 1,
+                "object": "chat.completion.chunk", "choices": choices, **metadata,
+            })
+
+        stream = MagicMock()
+        stream.__aenter__.return_value = stream
+        stream.__aiter__.return_value = [
+            chunk([{"index": 0, "delta": {"content": "I will check."}}]),
+            chunk([{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "type": "function", "id": "call_1",
+                "function": {"name": "weather", "arguments": '{"city":"'},
+            }]}}]),
+            chunk([{"index": 0, "finish_reason": "tool_calls", "delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": 'Paris"}'},
+            }]}}]),
+            chunk([], usage={"prompt_tokens": 3, "completion_tokens": 9, "total_tokens": 12}),
+        ]
+        llm = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+            create=AsyncMock(return_value=stream),
+        )))
+        deltas = []
+        response = await invoke_openai_chat_completions(
+            llm=llm, model="gpt-4.1", messages=[], tools=[], max_tokens=100,
+            on_text=deltas.append,
+        )
+        parsed = openai_response_formater(response)
+
+        self.assertEqual(deltas, ["I will check."])
+        self.assertEqual(parsed["tool_calls"], [{
+            "type": "tool_call", "tool_call_id": "call_1", "name": "weather",
+            "input": {"city": "Paris"},
+        }])
+        self.assertEqual(parsed["usage"]["total_tokens"], 12)
+
+    async def test_openai_responses_forwards_only_visible_text_deltas(self):
+        final = SimpleNamespace(status="completed", output=["native output"])
+        stream = MagicMock()
+        stream.__aenter__.return_value = stream
+        stream.__aiter__.return_value = [
+            SimpleNamespace(type="response.output_text.delta", delta="Hello."),
+            SimpleNamespace(type="response.function_call_arguments.delta", delta="Tool input"),
+            SimpleNamespace(type="response.reasoning_summary_text.delta", delta="Reasoning"),
+            SimpleNamespace(type="response.completed", response=final),
+        ]
+        create = AsyncMock(return_value=stream)
+        llm = SimpleNamespace(responses=SimpleNamespace(create=create))
+        deltas = []
+
+        response = await invoke_openai_responses(
+            llm=llm, model="gpt-5.6-terra", instructions="", input_items=[],
+            tools=[], max_tokens=100, on_text=deltas.append,
+        )
+
+        self.assertEqual(deltas, ["Hello."])
+        self.assertIs(response, final)
+        self.assertTrue(create.await_args.kwargs["stream"])
+
+    async def test_anthropic_stream_preserves_the_final_native_message(self):
+        async def text_stream():
+            yield "Hello"
+            yield " there."
+
+        final = SimpleNamespace(content=["native tool call"])
+        stream = SimpleNamespace(
+            text_stream=text_stream(), get_final_message=AsyncMock(return_value=final),
+        )
+        context = MagicMock()
+        context.__aenter__.return_value = stream
+        llm = SimpleNamespace(messages=SimpleNamespace(stream=lambda **kwargs: context))
+        deltas = []
+
+        response = await invoke_anthropic_messages(
+            llm=llm, model="claude", system_prompt="", messages=[],
+            tools=[], max_tokens=100, on_text=deltas.append,
+        )
+
+        self.assertEqual(deltas, ["Hello", " there."])
+        self.assertIs(response, final)
+
+    async def test_gemini_stream_keeps_tool_signatures_and_excludes_thought_text(self):
+        def chunk(*parts, **metadata):
+            return gemini_types.GenerateContentResponse(
+                candidates=[gemini_types.Candidate(
+                    content=gemini_types.Content(role="model", parts=list(parts)), **metadata,
+                )],
+            )
+
+        async def chunks():
+            yield chunk(gemini_types.Part(text="Private reasoning", thought=True))
+            yield chunk(gemini_types.Part(text="Hello"))
+            yield chunk(gemini_types.Part(text=" there."))
+            yield chunk(gemini_types.Part(
+                function_call=gemini_types.FunctionCall(name="weather", args={"city": "Paris"}),
+                thought_signature=b"signature",
+            ), finish_reason="STOP")
+            yield gemini_types.GenerateContentResponse(
+                usage_metadata=gemini_types.GenerateContentResponseUsageMetadata(
+                    prompt_token_count=3, candidates_token_count=9, total_token_count=12,
+                ),
+            )
+
+        create_stream = AsyncMock(return_value=chunks())
+        llm = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(
+            generate_content_stream=create_stream,
+        )))
+        deltas = []
+
+        response = await invoke_gemini_generate_content(
+            llm=llm, model="gemini", system_prompt="", contents=[],
+            tools=[], max_tokens=100, on_text=deltas.append,
+        )
+        parsed = gemini_response_formater(response)
+
+        self.assertEqual(deltas, ["Hello", " there."])
+        self.assertEqual(parsed["text"], "Hello there.")
+        self.assertEqual(parsed["tool_calls"][0]["input"], {"city": "Paris"})
+        self.assertEqual(parsed["native_message"].parts[-1].thought_signature, b"signature")
+        self.assertEqual(parsed["usage"]["total_tokens"], 12)
 
 
 if __name__ == "__main__":

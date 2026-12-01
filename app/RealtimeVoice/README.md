@@ -7,16 +7,23 @@ Worker Agent.
 
 ## Speech policy
 
-Aura continues to use complete, non-streaming LLM iterations. After each
-iteration, `LLMFactory.aura_invoker` emits structural metadata to the pipeline:
+When voice is enabled, Aura streams the first model turn and opens its
+ElevenLabs connection in parallel. Only assistant text deltas reach the voice
+parser. The complete provider response is still used for tools, usage, and
+history. Speech eligibility is:
 
-- First iteration with tool calls: speak its tagged text as `opening`.
+- First iteration: stream its tagged text. Playback that begins before the
+  outcome of a tool-enabled turn is known uses `opening`.
 - Any later iteration with tool calls: silent, even when it contains text.
 - First tool-free reply (including direct chat): speak its tagged text as `final`.
 
-TTS uses the first `<aura_voice_response>...</aura_voice_response>` block
-and ignores later blocks in the same message. A missing, empty, or malformed
-first block produces no audio.
+The parser finds the first `<aura_voice_response>` block across chunk
+boundaries, sends complete sentences, and sends any remaining text when it
+finds the closing tag. If the block is malformed or unclosed, the stream stops
+and discards the buffered tail. Sentences already played can have been heard.
+On later tool-enabled OpenAI Responses turns, streaming starts when the API
+identifies a message as `final_answer`. For other providers or messages without
+that signal, the pipeline waits for the completed response to classify the turn.
 
 Tool requests, tool results, Worker Agent output, status events, internal
 reasoning, and context events never enter this pipeline.
@@ -42,9 +49,10 @@ Audio is base64-encoded signed 16-bit little-endian PCM. The default format is
 24 kHz mono. The client should decode and enqueue each `audio.delta` immediately
 rather than waiting for `audio.done`.
 
-The provider connection registers one resolved voice, streams all text segments
-as a single dialogue turn, flushes the final segment for short-response latency,
-and closes only after ElevenLabs emits its final marker. `eleven_v4` is also
+The provider connection registers one resolved voice, streams the segments as a
+single dialogue turn, and flushes the first live sentence to start playback.
+Closing the dialogue flushes any remaining text, and the backend reads through
+the provider's final marker. `eleven_v4` is also
 accepted through configuration, but `eleven_v4_turbo` is the realtime default.
 
 Example audio event:

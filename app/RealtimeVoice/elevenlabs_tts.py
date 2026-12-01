@@ -1,10 +1,10 @@
-"""ElevenLabs v4 Text-to-Dialogue transport for complete Aura text."""
+"""ElevenLabs v4 Text-to-Dialogue transport for Aura text."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Awaitable, Callable, Optional
+from typing import AsyncIterable, Awaitable, Callable, Optional
 from urllib.parse import urlencode
 import asyncio
 import base64
@@ -144,21 +144,22 @@ class ElevenLabsRealtimeTTS:
         text: str,
         on_audio: AudioCallback,
     ) -> VoiceSelection:
-        """Generate v4 dialogue and forward each validated PCM chunk.
+        """Synthesize complete text through the same streaming transport."""
 
-        Aura provides complete text, but sends it to ElevenLabs in natural
-        segments within one dialogue turn. The final input is explicitly
-        flushed so short acknowledgements start generating without waiting for
-        the provider's normal text-buffer threshold.
-        """
-
-        chunks = chunk_speech_text(
-            text,
-            target_chars=self.settings.text_chunk_chars,
-        )
-        if not chunks:
+        if not text.strip():
             raise ValueError("Cannot synthesize empty speech text")
 
+        async def complete_text():
+            yield text, True
+
+        return await self.stream_incremental(complete_text(), on_audio)
+
+    async def stream_incremental(
+        self,
+        inputs: AsyncIterable[tuple[str, bool]],
+        on_audio: AudioCallback,
+    ) -> VoiceSelection:
+        """Connect immediately, sending speech and receiving PCM concurrently."""
         voice = await self.resolve_voice()
         query = urlencode(
             {
@@ -187,45 +188,68 @@ class ElevenLabsRealtimeTTS:
                     )
                 )
 
-                for index, chunk in enumerate(chunks):
-                    await socket.send(
-                        json.dumps(
-                            {
-                                "inputs": [
-                                    {
+                closing = False
+
+                async def send_inputs() -> None:
+                    nonlocal closing
+                    iterator = aiter(inputs)
+                    try:
+                        while True:
+                            pending = asyncio.ensure_future(anext(iterator))
+                            try:
+                                while True:
+                                    ready, _ = await asyncio.wait({pending}, timeout=10)
+                                    if ready:
+                                        break
+                                    await socket.send(json.dumps({"keep_alive": True}))
+                                text, flush = pending.result()
+                            finally:
+                                if not pending.done():
+                                    pending.cancel()
+                                    await asyncio.gather(pending, return_exceptions=True)
+                                elif not pending.cancelled():
+                                    pending.exception()
+                            chunks = chunk_speech_text(
+                                text, target_chars=self.settings.text_chunk_chars
+                            )
+                            for index, chunk in enumerate(chunks):
+                                await socket.send(json.dumps({
+                                    "inputs": [{
                                         "text": chunk + " ",
                                         "voice_id": voice.voice_id,
                                         "new_turn": False,
-                                    }
-                                ],
-                                "flush": index == len(chunks) - 1,
-                            }
-                        )
-                    )
-                await socket.send(json.dumps({"close_socket": True}))
+                                    }],
+                                    "flush": flush and index == len(chunks) - 1,
+                                }))
+                    except StopAsyncIteration:
+                        closing = True
+                        await socket.send(json.dumps({"close_socket": True}))
 
-                received_audio = False
-                received_final = False
-                async for raw_message in socket:
-                    message = json.loads(raw_message)
-                    if not isinstance(message, dict):
-                        raise ValueError("ElevenLabs returned an invalid dialogue message")
-                    if message.get("error"):
-                        raise RuntimeError("ElevenLabs dialogue generation failed")
-                    audio = message.get("audio")
-                    if isinstance(audio, str) and audio:
-                        decoded = base64.b64decode(audio, validate=True)
-                        if len(decoded) > self.settings.max_websocket_message_bytes:
-                            raise ValueError("Audio chunk exceeds configured limit")
-                        received_audio = True
-                        await on_audio(audio)
-                    if message.get("is_final") is True:
-                        received_final = True
-                        break
-
-                if not received_final:
+                async def receive_audio() -> None:
+                    received_audio = False
+                    async for raw_message in socket:
+                        message = json.loads(raw_message)
+                        if not isinstance(message, dict):
+                            raise ValueError("ElevenLabs returned an invalid dialogue message")
+                        if message.get("error"):
+                            raise RuntimeError("ElevenLabs dialogue generation failed")
+                        audio = message.get("audio")
+                        if isinstance(audio, str) and audio:
+                            decoded = base64.b64decode(audio, validate=True)
+                            if len(decoded) > self.settings.max_websocket_message_bytes:
+                                raise ValueError("Audio chunk exceeds configured limit")
+                            received_audio = True
+                            await on_audio(audio)
+                        if message.get("is_final") is True:
+                            if not closing:
+                                raise RuntimeError("ElevenLabs ended before all speech was sent")
+                            if not received_audio:
+                                raise RuntimeError("ElevenLabs dialogue stream returned no audio")
+                            return
                     raise RuntimeError("ElevenLabs dialogue stream ended before finalization")
-                if not received_audio:
-                    raise RuntimeError("ElevenLabs dialogue stream returned no audio")
+
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(send_inputs())
+                    group.create_task(receive_audio())
 
         return voice
