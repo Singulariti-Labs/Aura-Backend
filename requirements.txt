@@ -9,7 +9,7 @@ attrs==25.4.0
 beautifulsoup4==4.14.2
 bs4==0.0.2
 cachetools==6.2.4
-certifi==2025.11.12
+certifi==2026.10.19
 cffi==2.0.0
 charset-normalizer==3.4.4
 colorama==0.4.6
@@ -64,7 +64,7 @@ multidict==6.7.0
 mypy-extensions==1.1.0
 nodeenv==1.10.0
 numpy==2.3.5
-openai==2.8.1
+openai==2.48.0
 orjson==3.11.4
 ormsgpack==1.12.0
 packaging==25.0
@@ -98,10 +98,10 @@ tokenizers==0.22.1
 tomlkit==0.13.3
 tqdm==4.67.1
 typer-slim==0.20.0
-typing-extensions==4.15.0
+typing-extensions==4.16.0
 typing-inspect==0.9.0
 typing-inspection==0.4.2
-urllib3==2.5.0
+urllib3==2.7.0
 uuid-utils==0.12.0
 uvicorn==0.34.3
 websockets==15.0.1
