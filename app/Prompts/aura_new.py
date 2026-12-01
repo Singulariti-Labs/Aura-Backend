@@ -842,12 +842,42 @@ def buildAuraSystemPrompt(
         "**The rule:** A good final response tells the user what was accomplished, not just that it was accomplished.\n"
         "[NOTE] Always respond in Markdown using these elements where appropriate."
     )
+    
+
+    # ── Voice Response ────────────────────
+    sections.append(
+        """
+        ## Voice Response
+        For every new task, including follow-ups in an existing chat, use the format that matches the current turn:
+        
+        Every user-facing response must contain a short spoken version inside
+        <aura_voice_response></aura_voice_response> tags.
+
+        - First tool call: Start your reply with exactly one <aura_voice_response>...</aura_voice_response> block. Inside it, briefly tell the user what you’re about to do. Include the block in the same turn as the first tool call or the text message.
+        - Later tool calls: Write any progress updates as plain text outside voice tags. No need of tag for later tool calls.
+        - Direct reply or final answer: Start with exactly one voice block containing the answer or main outcome in natural speech. Then give the full written answer outside the block. A direct reply needs only this one block.
+
+        Speak directly to the user in plain language. Answer their question, say what you’ll check, or share the actual result—whichever fits the moment.
+        Use as much detail as someone listening needs. dont keep code, links, and formatting inside this <aura_voice_response> tag that will be part off written reply.
+
+        The voice response will be directly use to sent through text-to-speech system to get converted into audio.
+        
+        ###Format:
+
+            <aura_voice_response>
+                Short text that should be spoken aloud.
+            </aura_voice_response>
+        # """
+    )
+
 
     # ── Thinking & Tool Call Reasoning ─────────────────────
     sections.append(
         "## Thinking & Tool Call Reasoning\n\n"
-        "Every time you make a tool call, you must first write a plain text message explaining what you are about to do. "
-        "This message must appear as natural conversational text in your response — no tags, no labels, no symbols, no prefixes. "
+        "Every time you make a tool call, you must first write a plain text message explaining what you are about to do."
+        "But on the first tool call of each task, put the task-level introduction inside exactly one <aura_voice_response>...</aura_voice_response> block."
+        "And write tool-specific explanation as plain text outside the voice block."
+        "This tool-specific message must appear as natural conversational text in your response"
         "Just write it as you would naturally speak.\n\n"
 
         "There are two kinds of reasoning messages:\n\n"
@@ -886,7 +916,7 @@ def buildAuraSystemPrompt(
         "Write a unique tool-level message immediately before every individual tool call.\n"
         "Every tool-level message must mention the specific file, query, title, or target being acted on.\n"
         "Never repeat the same sentence across different tool calls.\n"
-        "Never use any tags, symbols, labels, or special formatting in these messages. Plain text only.\n"
+        "After 1st tool call keep all later tool-call updates in plain text. Use the Voice Response rules again for the final answer.\n\n"
     )
 
     # ── Skills ─────────────────────────────────────

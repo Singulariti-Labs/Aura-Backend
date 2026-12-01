@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import aclosing
 import json
+from types import SimpleNamespace
 import uuid
 from typing import Any, Dict, List, Optional, Sequence
 
 from app.LLM.model_bridge.common import (
+    AssistantTextCallback,
     as_dict,
     is_remote_url,
     parse_data_url,
@@ -211,7 +214,7 @@ def gemini_response_formater(response: Any) -> Dict[str, Any]:
     native_tool_call_ids: Dict[str, Optional[str]] = {}
     for part in parts:
         text = getattr(part, "text", None)
-        if text:
+        if text and not getattr(part, "thought", False):
             content_blocks.append({"type": "text", "text": text})
         function_call = getattr(part, "function_call", None)
         if function_call is not None:
@@ -277,6 +280,7 @@ async def invoke_gemini_generate_content(
     contents: List[Any],
     tools: List[Dict[str, Any]],
     max_tokens: int,
+    on_text: Optional[AssistantTextCallback] = None,
 ) -> Any:
     """Invoke Google's native asynchronous ``models.generate_content`` API."""
 
@@ -295,8 +299,44 @@ async def invoke_gemini_generate_content(
     if tools:
         config["tools"] = tools
         config["tool_config"] = {"function_calling_config": {"mode": "AUTO"}}
-    return await client.models.generate_content(
-        model=model,
-        contents=contents,
-        config=config,
+    request = {"model": model, "contents": contents, "config": config}
+    if on_text is None:
+        return await client.models.generate_content(**request)
+
+    stream = await client.models.generate_content_stream(**request)
+    usage = model_version = finish_reason = native_content = None
+    parts = []
+    async with aclosing(stream):
+        async for chunk in stream:
+            usage = chunk.usage_metadata or usage
+            model_version = chunk.model_version or model_version
+            if not chunk.candidates:
+                continue
+            candidate = chunk.candidates[0]
+            finish_reason = candidate.finish_reason or finish_reason
+            if candidate.content is None:
+                continue
+            native_content = candidate.content
+            for part in native_content.parts or []:
+                if part.text and not part.thought:
+                    on_text(part.text)
+                # Join adjacent text deltas without changing any tool calls or
+                # thought signatures that Gemini needs on the next request.
+                previous = parts[-1] if parts else None
+                if (
+                    part.text and not part.thought and not part.thought_signature
+                    and previous is not None and previous.text and not previous.thought
+                    and not previous.thought_signature
+                ):
+                    parts[-1] = previous.model_copy(update={"text": previous.text + part.text})
+                else:
+                    parts.append(part)
+    if finish_reason is None:
+        raise ValueError("Gemini stream ended without a finish reason.")
+    if native_content is not None:
+        native_content = native_content.model_copy(update={"parts": parts})
+    return SimpleNamespace(
+        candidates=[SimpleNamespace(content=native_content, finish_reason=finish_reason)],
+        usage_metadata=usage,
+        model_version=model_version,
     )
