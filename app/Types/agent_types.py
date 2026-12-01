@@ -177,7 +177,7 @@ class Role(str, Enum):
     TOOL = "tool"
 
 ROLE_TYPE = Literal["system", "user", "assistant", "tool"]  # type: ignore
-AGENT_TYPE = Literal["main", "supervisor", "aura", "interaction", "deep_research", "web_scraper", "web_search", "create_file", "delete_file", "edit_file", "insert_str", "rewrite_file", "str_replace", "patch", "complete", "ask", "execute_command", "grep", "ls", "ask_user", "glob", "get_app_context", "read_file", "screenshot", "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_scroll", "browser_back", "browser_press", "browser_get_images", "browser_vision", "browser_console", "create_memory", "memory_update", "read_memory"]    # type: ignore
+AGENT_TYPE = Literal["main", "supervisor", "aura", "worker_agent", "interaction", "deep_research", "web_scraper", "web_search", "create_file", "delete_file", "edit_file", "insert_str", "rewrite_file", "str_replace", "patch", "complete", "ask", "execute_command", "grep", "ls", "ask_user", "glob", "get_app_context", "read_file", "screenshot", "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_scroll", "browser_back", "browser_press", "browser_get_images", "browser_vision", "browser_console", "create_memory", "memory_update", "read_memory"]    # type: ignore
 RESPONSE_STATUS_TYPE = Literal["success", "failed", "incomplete"]
 
 # Provider mapping for user settings
@@ -212,7 +212,7 @@ DEFAULT_MODELS = {
 #   "user_input",               // User's raw input
 #   "aura_status",              // Status messages send to aura frontend.
 #   "task_request"              // Request coming from the aura frontend for new task.
-WS_MESSAGE_TYPE = Literal["client_tool_request", "server_tool_response", "client_tool_response", "error_message", "user_input", "aura_status", "aura_message", "task_request", "aura_thinking", "aura_context_message", "aura_context_tool_response", "aura_context_tool_request", "compression", "context_sequence", "onboarding", "onboarding_response"]
+WS_MESSAGE_TYPE = Literal["client_tool_request", "server_tool_response", "client_tool_response", "error_message", "user_input", "aura_status", "aura_message", "aura_voice_response_stream", "task_request", "aura_thinking", "aura_context_message", "aura_context_tool_response", "aura_context_tool_request", "compression", "context_sequence", "onboarding", "onboarding_response"]
 
 class StepStatus(Enum):
     PENDING = "pending"
@@ -233,6 +233,18 @@ class StepsList(BaseModel):
 class SupervisorToolInput(BaseModel):
     query: str
     system_info: Optional[SystemInfo | str] = None
+
+
+class WorkerAgentToolInput(BaseModel):
+    query: str = Field(
+        ...,
+        min_length=1,
+        description=(
+            "A complete, self-contained task brief for the worker agent. Include "
+            "the goal, constraints, expected deliverables, and success criteria "
+            "needed to finish the complex task."
+        ),
+    )
 
 class InteractionToolInput(BaseModel):
     query: str

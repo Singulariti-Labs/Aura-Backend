@@ -1,7 +1,8 @@
 from dotenv import load_dotenv
-from typing import Optional, List, Union, Dict, Any
+from typing import TYPE_CHECKING, Awaitable, Callable, Optional, List, Union, Dict, Any
 import asyncio
 from functools import partial
+import logging
 from langchain_openai.chat_models.base import ChatOpenAI
 from langchain_anthropic import ChatAnthropic
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -55,6 +56,7 @@ from app.LLM.model_bridge.anthropic import (
     invoke_anthropic_messages,
 )
 from app.LLM.model_bridge.common import (
+    AssistantTextCallback,
     build_user_message,
     canonical_tool_result,
     configured_output_limit,
@@ -82,8 +84,14 @@ from app.RateLimit.rate_limit_service import schedule_token_usage_update
 from app.RateLimit.token_pricing import calculate_token_cost_usd_float
 from datetime import datetime
 
+if TYPE_CHECKING:
+    from app.RealtimeVoice.pipeline import RealtimeVoicePipeline
+
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
+AuraIterationCallback = Callable[[Dict[str, Any]], Awaitable[None]]
 
 class LLMFactory():
     """
@@ -613,6 +621,8 @@ class LLMFactory():
             compression_id: Optional[str] = None,
             openai_api_mode: Optional[OpenAIApiMode] = None,
             reasoning_effort: Optional[str] = None,
+            iteration_callback: Optional[AuraIterationCallback] = None,
+            voice_pipeline: Optional["RealtimeVoicePipeline"] = None,
         ) -> Dict[str, Any]:
         """Run Aura's lightweight native model-and-tool orchestration loop.
 
@@ -847,9 +857,17 @@ class LLMFactory():
                     "compression": compression_event,
                 }
 
-            started_at = time.perf_counter()
-            try:
-                raw_response = await self._invoke_aura_model(
+            async def invoke_iteration_model() -> Any:
+                on_text = None
+                if voice_pipeline is not None:
+                    on_text = voice_pipeline.start_iteration(
+                        iteration=iteration,
+                        can_call_tools=bool(native_tools),
+                        supports_final_phase=provider == "openai"
+                        and resolved_openai_api_mode == "responses",
+                    )
+
+                return await self._invoke_aura_model(
                     provider=provider,
                     llm=llm,
                     model_name=model_name,
@@ -859,8 +877,16 @@ class LLMFactory():
                     output_limit=output_limit,
                     openai_api_mode=resolved_openai_api_mode,
                     reasoning_effort=reasoning_effort,
+                    on_text=on_text,
+                    final_text_only=iteration > 0 and bool(native_tools),
                 )
+
+            started_at = time.perf_counter()
+            try:
+                raw_response = await invoke_iteration_model()
             except Exception as exc:
+                if voice_pipeline is not None:
+                    voice_pipeline.discard_iteration()
                 if not self._is_context_length_error(exc):
                     raise
                 recovery_event = await context_manager.compress_if_needed(
@@ -878,17 +904,7 @@ class LLMFactory():
                     system_prompt=system_prompt,
                     openai_api_mode=resolved_openai_api_mode,
                 )
-                raw_response = await self._invoke_aura_model(
-                    provider=provider,
-                    llm=llm,
-                    model_name=model_name,
-                    system_prompt=system_prompt,
-                    native_messages=native_messages,
-                    native_tools=native_tools,
-                    output_limit=output_limit,
-                    openai_api_mode=resolved_openai_api_mode,
-                    reasoning_effort=reasoning_effort,
-                )
+                raw_response = await invoke_iteration_model()
             parsed = self._parse_aura_response(
                 provider,
                 raw_response,
@@ -908,6 +924,30 @@ class LLMFactory():
             finish_reason = str(parsed.get("finish_reason") or "").lower()
             if finish_reason in {"max_tokens", "max_token", "length"}:
                 raise MaxOutputTokenLimitError(details=details, usage=usage)
+
+            if voice_pipeline is not None or iteration_callback is not None:
+                iteration_event = {
+                    "iteration": iteration,
+                    "text": parsed.get("text") or "",
+                    "has_tool_calls": bool(tool_calls),
+                    "tool_names": [str(call.get("name") or "") for call in tool_calls],
+                    "finish_reason": parsed.get("finish_reason"),
+                }
+                callbacks = (
+                    voice_pipeline.handle_iteration if voice_pipeline is not None else None,
+                    iteration_callback,
+                )
+                for callback in callbacks:
+                    if callback is None:
+                        continue
+                    try:
+                        await callback(iteration_event)
+                    except Exception:
+                        logger.exception(
+                            "Aura iteration callback failed task_id=%s iteration=%s",
+                            resolved_task_id,
+                            iteration,
+                        )
 
             assistant_message = await context_manager.record_assistant(
                 parsed["message"]
@@ -1188,6 +1228,8 @@ class LLMFactory():
         output_limit: int,
         openai_api_mode: Optional[OpenAIApiMode] = None,
         reasoning_effort: Optional[str] = None,
+        on_text: Optional[AssistantTextCallback] = None,
+        final_text_only: bool = False,
     ) -> Any:
         """Send one Aura request through the selected provider's native API."""
 
@@ -1199,6 +1241,7 @@ class LLMFactory():
                 messages=native_messages,
                 tools=native_tools,
                 max_tokens=output_limit,
+                on_text=on_text,
             )
         if provider == "openai":
             if openai_api_mode == "responses":
@@ -1210,6 +1253,8 @@ class LLMFactory():
                     tools=native_tools,
                     max_tokens=output_limit,
                     reasoning_effort=reasoning_effort,
+                    on_text=on_text,
+                    final_text_only=final_text_only,
                 )
             return await invoke_openai_chat_completions(
                 llm=llm,
@@ -1217,6 +1262,7 @@ class LLMFactory():
                 messages=native_messages,
                 tools=native_tools,
                 max_tokens=output_limit,
+                on_text=on_text,
             )
         return await invoke_gemini_generate_content(
             llm=llm,
@@ -1225,6 +1271,7 @@ class LLMFactory():
             contents=native_messages,
             tools=native_tools,
             max_tokens=output_limit,
+            on_text=on_text,
         )
 
 
