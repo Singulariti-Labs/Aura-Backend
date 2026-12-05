@@ -25,8 +25,22 @@ On later tool-enabled OpenAI Responses turns, streaming starts when the API
 identifies a message as `final_answer`. For other providers or messages without
 that signal, the pipeline waits for the completed response to classify the turn.
 
-Tool requests, tool results, Worker Agent output, status events, internal
-reasoning, and context events never enter this pipeline.
+Regular tool requests and results, Worker Agent output, internal reasoning, and
+status and context events do not enter the assistant-text parser.
+
+### Tool narration
+
+To add voice to an Aura tool, declare an optional `voice: ToolVoiceInput` in its
+input schema and add the tool name to `VOICE_ENABLED_TOOLS` in `pipeline.py`.
+The model supplies plain text in `voice.text`. After a successful tool result,
+Aura queues it in the existing TTS pipeline. It respects the same voice and mute
+settings as assistant replies. The `<aura_voice_response>` tag remains the
+format for regular assistant text.
+
+Audio uses the same event sequence and encoding below. Tool speech carries
+`phase: "tool"`, `source: "aura_tool"`, `tool`, and `tool_call_id` on every event.
+For `guide_me`, synthesis is queued after the desktop acknowledges the overlay.
+See the [guide_me client contract](../Agentic_Tools/GUIDE_ME.md).
 
 ## Client protocol
 

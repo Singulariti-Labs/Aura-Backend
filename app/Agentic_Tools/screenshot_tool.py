@@ -28,7 +28,7 @@ class ScreenshotToolExecutor():
         """
         try:
             # 1. Send websocket request to client to request a screenshot
-            await send_ws_message(
+            call_id = await send_ws_message(
                 websocket=self.websocket,
                 type="client_tool_request",
                 chat_id=self.chat_id,
@@ -53,7 +53,7 @@ class ScreenshotToolExecutor():
             )
 
             # 3. Wait for client tool response
-            tool_resp = await task_manager.wait_for_tool_response(self.task_id, tool_call_id)
+            tool_resp = await task_manager.wait_for_tool_response(self.task_id, call_id or tool_call_id)
             response_type = tool_resp.get("type")
 
             if response_type == "client_tool_response":
@@ -64,6 +64,9 @@ class ScreenshotToolExecutor():
                     base64_image = result.get("image_base64")
                     mime_type = result.get("mime_type") or result.get("mime") or "image/png"
                     resolution = result.get("resolution", {})
+                    capture_id = result.get("capture_id")
+                    if not isinstance(capture_id, str) or not 0 < len(capture_id) <= 128:
+                        capture_id = call_id or tool_call_id
 
                     if not base64_image:
                         return {
@@ -79,13 +82,14 @@ class ScreenshotToolExecutor():
                     final_result = {
                         "success": True,
                         "output": "Screenshot captured successfully.",
+                        "capture_id": capture_id,
                     }
 
                     update_memory(role="assistant", content=assistant_message, memory=self.shared_memory)
                     update_memory(
                         role="tool", 
                         name="screenshot", 
-                        tool_call_id=tool_call_id, 
+                        tool_call_id=call_id or tool_call_id,
                         content=json.dumps(final_result), 
                         memory=self.shared_memory,
                         base64_images=[base64_image]
@@ -94,8 +98,7 @@ class ScreenshotToolExecutor():
                     # Return neutral screenshot data. The agent scratchpad formatter
                     # turns this into provider-compatible multimodal messages.
                     return {
-                        "success": True,
-                        "output": "Screenshot captured successfully.",
+                        **final_result,
                         "image_base64": base64_image,
                         "mime_type": mime_type,
                         "resolution": resolution,

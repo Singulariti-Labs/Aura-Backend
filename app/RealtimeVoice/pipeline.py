@@ -16,19 +16,24 @@ from app.RealtimeVoice.config import (
 )
 from app.RealtimeVoice.elevenlabs_tts import ElevenLabsRealtimeTTS
 from app.RealtimeVoice.protocol import RealtimeVoiceProtocol, SpeechPhase
-from app.RealtimeVoice.text import StreamingSpeechText, extract_speech_text
+from app.RealtimeVoice.text import StreamingSpeechText, extract_speech_text, normalize_tool_speech
 
 
 logger = logging.getLogger(__name__)
 _STOP = object()
 
+# A tool opts in by using the shared ToolVoiceInput schema and appearing here.
+VOICE_ENABLED_TOOLS = frozenset({"guide_me"})
+
 
 @dataclass(frozen=True, slots=True)
 class SpeechRequest:
-    """One complete, explicitly approved conversational Aura utterance."""
+    """One complete, eligible utterance from Aura or a voice-enabled tool."""
 
     phase: SpeechPhase
     text: str
+    tool_name: str | None = None
+    tool_call_id: str | None = None
 
 
 class StreamingSpeechRequest:
@@ -208,8 +213,25 @@ class RealtimeVoicePipeline:
         if normalized:
             await self._queue.put(SpeechRequest(phase=phase, text=normalized))
 
+    async def submit_tool_speech(self, tool_call: dict[str, Any]) -> None:
+        """Queue an allowlisted tool's explicit voice text after successful execution."""
+        tool_name = tool_call.get("name")
+        if self._closed or not isinstance(tool_name, str) or tool_name not in VOICE_ENABLED_TOOLS:
+            return
+        tool_input = tool_call.get("input")
+        voice = tool_input.get("voice") if isinstance(tool_input, dict) else None
+        text = voice.get("text") if isinstance(voice, dict) else None
+        if not isinstance(text, str):
+            return
+        normalized = normalize_tool_speech(text, max_chars=self.settings.max_text_chars)
+        if normalized:
+            await self._queue.put(SpeechRequest(
+                phase="tool", text=normalized, tool_name=tool_name,
+                tool_call_id=tool_call.get("tool_call_id"),
+            ))
+
     async def close(self) -> None:
-        """Drain queued opening/final speech and stop the consumer cleanly."""
+        """Drain queued conversation and tool speech, then stop the consumer."""
 
         if self._closed:
             return
@@ -254,6 +276,8 @@ class RealtimeVoicePipeline:
             return RealtimeVoiceProtocol.create(
                 websocket=self.websocket, task_id=self.task_id,
                 chat_id=self.chat_id, phase=request.phase,
+                tool_name=request.tool_name if isinstance(request, SpeechRequest) else None,
+                tool_call_id=request.tool_call_id if isinstance(request, SpeechRequest) else None,
             )
 
         async def announce() -> RealtimeVoiceProtocol:
