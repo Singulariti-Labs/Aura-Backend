@@ -46,6 +46,12 @@ def extract_speech_text(text: str, *, max_chars: int) -> str:
     return _limit_speech_text(_normalize_speech_text(value), max_chars)
 
 
+def normalize_tool_speech(text: str, *, max_chars: int) -> str:
+    """Clean explicit tool speech without interpreting assistant voice tags."""
+    text = _TAG.sub(" ", _CODE_BLOCK.sub(" ", text))
+    return _limit_speech_text(_normalize_speech_text(text), max_chars)
+
+
 def _normalize_speech_text(value: str) -> str:
     value = _MARKDOWN_LINK.sub(r"\1", value)
     value = _RAW_URL.sub("", value)

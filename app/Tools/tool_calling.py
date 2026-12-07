@@ -42,6 +42,7 @@ from app.Tools.create_memory import CreateMemoryTool
 from app.Tools.memory_update import MemoryUpdateTool
 from app.Tools.read_memory import ReadMemoryTool
 from app.Tools.computer_use import ComputerUseTool
+from app.Tools.guide_me import GuideMeTool
 from app.Tools.worker_agent import WorkerAgentTool
 
 if TYPE_CHECKING:
@@ -125,6 +126,7 @@ class Tools():
         self.memory_update_tool = MemoryUpdateTool(llm=self.llm, memory=self.memory, task_id=self.task_id, chat_id=self.chat_id)
         self.read_memory_tool = ReadMemoryTool(llm=self.llm, memory=self.memory, task_id=self.task_id, chat_id=self.chat_id)
         self.computer_use_tool = ComputerUseTool(llm=self.llm, memory=self.memory, task_id=self.task_id, chat_id=self.chat_id)
+        self.guide_me_tool = GuideMeTool(task_id=self.task_id, chat_id=self.chat_id, memory=self.memory)
         self.worker_agent_tool = WorkerAgentTool(
             llm=self.llm,
             tools=self,
@@ -161,7 +163,7 @@ class Tools():
         ]
         return tools
 
-    def get_conversation_tools(self):
+    def get_conversation_tools(self, *, guide_me_supported: bool = False):
         """Return the small, safe tool set exposed to conversational Aura.
 
         This layer can answer directly or perform short read-only lookups. Any
@@ -169,7 +171,7 @@ class Tools():
         delegation boundary.
         """
 
-        return [
+        tools = [
             self.web_search_tool.to_tool(),
             self.grep_tool.to_tool(),
             self.ls_tool.to_tool(),
@@ -184,6 +186,9 @@ class Tools():
             self.read_memory_tool.to_tool(),
             self.worker_agent_tool.to_tool(),
         ]
+        if guide_me_supported:
+            tools.append(self.guide_me_tool.to_tool())
+        return tools
 
     def get_worker_tools(self):
         """Return all execution tools available to the delegated worker.

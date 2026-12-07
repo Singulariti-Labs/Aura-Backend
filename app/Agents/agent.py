@@ -1,4 +1,4 @@
-from typing import Optional, List, Any, Dict, Union
+from typing import Optional, List, Any, Dict
 from fastapi import WebSocket
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -6,7 +6,7 @@ from asyncpg import Pool
 
 
 from app.Agents.base_agent import BaseAgent
-from app.Types.agent_types import LLMConfig, SystemInfo, AuraConfig
+from app.Types.agent_types import LLMConfig, SystemInfo, AuraConfig, RecentInteraction
 from app.LLM.llm_factory import LLMFactory
 from app.LLM.memory import Message, Memory
 from app.Prompts.agent import AGENT_PROMPT
@@ -47,7 +47,7 @@ class Agent(BaseAgent):
         system_info: SystemInfo,
         llm: LLMConfig,
         maxTokens: int = 128000,
-        screenshot: Optional[Union[Dict[str, Any], List[str], str]] = None,
+        screenshot: dict[str, Any] | list[dict[str, Any] | str] | str | None = None,
         pool: Pool | None = None,
         user_id: Optional[str] = None,
         aura_config: Optional[AuraConfig] = None,
@@ -57,6 +57,7 @@ class Agent(BaseAgent):
         rate_limit_loop: Optional[Any] = None,
         runtime_task_id: Optional[str] = None,
         compression_id: Optional[str] = None,
+        recent_interactions: list[RecentInteraction] | None = None,
     ):
         self.query = query
         self.task_id = task_id
@@ -87,18 +88,20 @@ class Agent(BaseAgent):
         self.max_tokens = maxTokens
         self.system_info = system_info
         
-        # Normalize screenshot parameter to List[str] of base64 strings
-        processed_screenshot = None
-        if screenshot:
-            if isinstance(screenshot, dict):
-                processed_screenshot = [screenshot.get("data") or screenshot.get("content") or screenshot.get("image_base64")]
-            elif isinstance(screenshot, str):
-                processed_screenshot = [screenshot]
-            else:
-                processed_screenshot = screenshot
-        self.screenshot = processed_screenshot
+        # Keep raw capture metadata for Aura's walkthrough while legacy image
+        # consumers continue to receive their existing base64-only contract.
+        self.aura_screenshot = screenshot
+        shots = screenshot if isinstance(screenshot, list) else [screenshot]
+        images = []
+        for shot in shots:
+            if isinstance(shot, dict):
+                shot = shot.get("data") or shot.get("content") or shot.get("image_base64")
+            if isinstance(shot, str) and shot:
+                images.append(shot)
+        self.screenshot = images or None
         self.agent_prompt = AGENT_PROMPT
         self.history = history
+        self.recent_interactions = list(recent_interactions or [])
         self.aura_config = aura_config or AuraConfig()
         # Runtime-bound tools must use the scheduler's operation ID. For normal
         # tasks this equals task_id; standalone compression uses compression_id.
@@ -214,7 +217,12 @@ class Agent(BaseAgent):
                     # Calling Aura Agent
                     # Conversational Aura receives only fast/read-only tools and
                     # delegates complex execution to worker_agent.
-                    tools = self.tools.get_conversation_tools()
+                    capabilities = self.payload.get("client_capabilities")
+                    guide_me_supported = isinstance(capabilities, list) and "guide_me" in capabilities
+                    if guide_me_supported:
+                        tools = self.tools.get_conversation_tools(guide_me_supported=True)
+                    else:
+                        tools = self.tools.get_conversation_tools()
 
                     prompt = buildAuraSystemPrompt(
                         system_info=self.system_info,
@@ -262,8 +270,9 @@ class Agent(BaseAgent):
                         llm=self.llm,
                         agent_type="aura",
                         history=self.history,
+                        recent_interactions=self.recent_interactions,
                         llm_provider=llm_provider,
-                        screenshot=self.screenshot,
+                        screenshot=self.aura_screenshot if guide_me_supported else self.screenshot,
                         max_tokens=self.max_tokens,
                         task_id=self.task_id,
                         runtime_task_id=self.runtime_task_id,
@@ -290,7 +299,7 @@ class Agent(BaseAgent):
                     else:
                         final_result = "Aura LLM run failed, task failed to complete successfull."
 
-                    if not compression_only:
+                    if not compression_only and not result.get("guide_step_displayed"):
                         # SEND_RESPONSE_TO_CLIENT - Aura Agent output
                         final_sequence = next(
                             (

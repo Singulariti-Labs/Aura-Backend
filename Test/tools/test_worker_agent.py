@@ -42,6 +42,7 @@ class WorkerToolRegistryTests(unittest.TestCase):
             "get_app_context_tool": "get_app_context",
             "read_file_tool": "read_file",
             "screenshot_tool": "screenshot",
+            "guide_me_tool": "guide_me",
             "browser_navigate_tool": "browser_navigate",
             "browser_snapshot_tool": "browser_snapshot",
             "browser_get_images_tool": "browser_get_images",
@@ -55,6 +56,10 @@ class WorkerToolRegistryTests(unittest.TestCase):
         names = {tool.name for tool in tools.get_conversation_tools()}
 
         self.assertEqual(names, expected)
+        self.assertEqual(
+            {tool.name for tool in tools.get_conversation_tools(guide_me_supported=True)},
+            expected | {"guide_me"},
+        )
         self.assertTrue(
             names.isdisjoint(
                 {

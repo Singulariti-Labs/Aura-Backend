@@ -24,6 +24,7 @@ from app.Types.agent_types import (
     AGENT_TYPE,
     LLMConfig,
     OpenAIApiMode,
+    RecentInteraction,
     StepsList,
     SystemInfo,
     get_openai_api_mode,
@@ -623,6 +624,7 @@ class LLMFactory():
             reasoning_effort: Optional[str] = None,
             iteration_callback: Optional[AuraIterationCallback] = None,
             voice_pipeline: Optional["RealtimeVoicePipeline"] = None,
+            recent_interactions: Optional[List[RecentInteraction]] = None,
         ) -> Dict[str, Any]:
         """Run Aura's lightweight native model-and-tool orchestration loop.
 
@@ -634,6 +636,7 @@ class LLMFactory():
 
         ``chat_history`` remains for drop-in compatibility. The provider-neutral
         ``history`` argument is the authoritative conversation history.
+        ``recent_interactions`` is optional context for the current user turn.
         """
 
         del chat_history
@@ -763,12 +766,37 @@ class LLMFactory():
                     }
                 )
         canonical_messages = context_manager.snapshot.canonical_messages
-        native_messages = self._format_aura_messages(
-            provider=provider,
-            canonical_messages=context_manager.effective_messages(),
-            system_prompt=system_prompt,
-            openai_api_mode=resolved_openai_api_mode,
-        )
+        recent_interactions_text = None
+        current_user_sequence = None
+        if user_message is not None and recent_interactions:
+            current_user_sequence = canonical_messages[-1]["sequence"]
+            entries = json.dumps(
+                [interaction.model_dump() for interaction in recent_interactions],
+                ensure_ascii=False,
+            )
+            # Keep multilingual text readable and escape isolated surrogates from JSON clients.
+            entries = entries.encode("utf-8", errors="backslashreplace").decode("utf-8")
+            recent_interactions_text = (
+                "This are the past 10 **recent interactions across chats (oldest first)**\n\n"
+                + entries
+            )
+
+        def format_model_context() -> List[Any]:
+            """Attach cross-chat context only to the model's copy of the current turn."""
+            messages = context_manager.effective_messages()
+            if recent_interactions_text is not None:
+                for message in reversed(messages):
+                    if message.get("sequence") == current_user_sequence:
+                        message["content"].insert(0, {"type": "text", "text": recent_interactions_text})
+                        break
+            return self._format_aura_messages(
+                provider=provider,
+                canonical_messages=messages,
+                system_prompt=system_prompt,
+                openai_api_mode=resolved_openai_api_mode,
+            )
+
+        native_messages = format_model_context()
 
         generated_messages: List[Dict[str, Any]] = []
         intermediate_steps: List[Dict[str, Any]] = []
@@ -813,12 +841,7 @@ class LLMFactory():
             preflight_pending = False
             if compression_event is not None:
                 canonical_messages = context_manager.snapshot.canonical_messages
-                native_messages = self._format_aura_messages(
-                    provider=provider,
-                    canonical_messages=context_manager.effective_messages(),
-                    system_prompt=system_prompt,
-                    openai_api_mode=resolved_openai_api_mode,
-                )
+                native_messages = format_model_context()
 
             if force_preflight_compression:
                 if context_manager.snapshot.compressor_state.status == "failed":
@@ -883,7 +906,17 @@ class LLMFactory():
 
             started_at = time.perf_counter()
             try:
-                raw_response = await invoke_iteration_model()
+                try:
+                    raw_response = await invoke_iteration_model()
+                except Exception as exc:
+                    if recent_interactions_text is None or not self._is_context_length_error(exc):
+                        raise
+                    # Retry with the current chat intact before compressing its history.
+                    if voice_pipeline is not None:
+                        voice_pipeline.discard_iteration()
+                    recent_interactions_text = None
+                    native_messages = format_model_context()
+                    raw_response = await invoke_iteration_model()
             except Exception as exc:
                 if voice_pipeline is not None:
                     voice_pipeline.discard_iteration()
@@ -898,12 +931,7 @@ class LLMFactory():
                 )
                 if recovery_event is None:
                     raise
-                native_messages = self._format_aura_messages(
-                    provider=provider,
-                    canonical_messages=context_manager.effective_messages(),
-                    system_prompt=system_prompt,
-                    openai_api_mode=resolved_openai_api_mode,
-                )
+                native_messages = format_model_context()
                 raw_response = await invoke_iteration_model()
             parsed = self._parse_aura_response(
                 provider,
@@ -980,12 +1008,22 @@ class LLMFactory():
                     agent_type=agent_type,
                 )
 
-            raw_tool_results = await asyncio.gather(
-                *[
-                    self._execute_native_tool_call(tool_call, tool_map)
-                    for tool_call in tool_calls
-                ]
-            )
+            guide_call = next((call for call in tool_calls if call.get("name") == "guide_me"), None)
+
+            async def execute_tool(tool_call: Dict[str, Any]) -> Dict[str, Any]:
+                # A walkthrough shows one step and leaves the app under the user's control.
+                if guide_call is not None and tool_call is not guide_call:
+                    return canonical_tool_result(
+                        tool_call=tool_call,
+                        error=ValueError("Call guide_me alone to show one step"),
+                    )
+                return await self._execute_native_tool_call(
+                    tool_call, tool_map, voice_pipeline=voice_pipeline,
+                )
+
+            raw_tool_results = await asyncio.gather(*[
+                execute_tool(tool_call) for tool_call in tool_calls
+            ])
             tool_results = await context_manager.record_tool_batch(
                 raw_tool_results
             )
@@ -1010,6 +1048,24 @@ class LLMFactory():
                 generated_messages=generated_messages,
                 intermediate_steps=intermediate_steps,
             )
+            if any(
+                item["tool_name"] == "guide_me" and not item["is_error"]
+                for item in tool_results
+            ):
+                # A displayed guide step is this turn's user-facing output.
+                # Next starts a new turn with a fresh screenshot.
+                result = self._build_aura_result(
+                    parsed_response={},
+                    generated_messages=generated_messages,
+                    intermediate_steps=intermediate_steps,
+                    aggregate_usage=aggregate_usage,
+                    provider=provider,
+                    model_name=model_name,
+                    iterations=iteration + 1,
+                    agent_type=agent_type,
+                )
+                result["guide_step_displayed"] = True
+                return result
 
         raise RuntimeError(
             "aura_invoker reached the maximum of 100 model/tool iterations "
@@ -1364,6 +1420,8 @@ class LLMFactory():
     async def _execute_native_tool_call(
         tool_call: Dict[str, Any],
         tool_map: Dict[str, Any],
+        *,
+        voice_pipeline: Optional["RealtimeVoicePipeline"] = None,
     ) -> Dict[str, Any]:
         """Execute one native tool request and return a canonical tool result.
 
@@ -1388,9 +1446,19 @@ class LLMFactory():
         }
         try:
             result = await tool.ainvoke(invocation)
-            return canonical_tool_result(tool_call=tool_call, result=result)
+            canonical_result = canonical_tool_result(tool_call=tool_call, result=result)
         except Exception as exc:
             return canonical_tool_result(tool_call=tool_call, error=exc)
+        if (
+            voice_pipeline is not None
+            and not canonical_result["is_error"]
+            and getattr(result, "status", None) != "error"
+        ):
+            try:
+                await voice_pipeline.submit_tool_speech(tool_call)
+            except Exception:
+                logger.exception("Unable to queue speech for Aura tool %s", tool_call.get("name"))
+        return canonical_result
 
 
     @staticmethod

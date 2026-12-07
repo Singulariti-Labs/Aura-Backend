@@ -374,6 +374,20 @@ def build_user_message(
             data = shot
             media_type = "image/png"
         if data:
+            if isinstance(shot, dict) and isinstance(shot.get("capture_id"), str):
+                capture_id = shot["capture_id"]
+                if 0 < len(capture_id) <= 128:
+                    resolution = shot.get("resolution")
+                    metadata = {"capture_id": capture_id}
+                    if isinstance(resolution, dict):
+                        for dimension in ("width", "height"):
+                            value = resolution.get(dimension)
+                            if type(value) is int and value > 0:
+                                metadata[dimension] = value
+                    blocks.append({
+                        "type": "text",
+                        "text": f"Metadata for the following screenshot: {json_text(metadata)}",
+                    })
             blocks.append(
                 {
                     "type": "image",

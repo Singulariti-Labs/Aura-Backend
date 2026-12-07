@@ -14,6 +14,7 @@ from app.api.websocket_utils import send_ws_message
 SpeechPhase = Literal[
     "opening",
     "final",
+    "tool",
     "input_required",
     "blocking_error",
     "cancelled",
@@ -29,6 +30,8 @@ class RealtimeVoiceProtocol:
     chat_id: str
     phase: SpeechPhase
     response_id: str
+    tool_name: str | None = None
+    tool_call_id: str | None = None
 
     @classmethod
     def create(
@@ -38,6 +41,8 @@ class RealtimeVoiceProtocol:
         task_id: str,
         chat_id: str,
         phase: SpeechPhase,
+        tool_name: str | None = None,
+        tool_call_id: str | None = None,
     ) -> "RealtimeVoiceProtocol":
         return cls(
             websocket=websocket,
@@ -45,9 +50,16 @@ class RealtimeVoiceProtocol:
             chat_id=chat_id,
             phase=phase,
             response_id=f"aura-voice-{uuid.uuid4()}",
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
         )
 
     async def _send(self, event: str, **payload: Any) -> None:
+        source = {"source": "aura_conversation"}
+        if self.tool_name is not None:
+            source = {
+                "source": "aura_tool", "tool": self.tool_name, "tool_call_id": self.tool_call_id,
+            }
         await send_ws_message(
             self.websocket,
             type="aura_voice_response_stream",
@@ -57,7 +69,7 @@ class RealtimeVoiceProtocol:
                 "event": event,
                 "response_id": self.response_id,
                 "phase": self.phase,
-                "source": "aura_conversation",
+                **source,
                 **payload,
             },
         )
