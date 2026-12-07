@@ -9,6 +9,7 @@ from openai.types.chat import ChatCompletionChunk
 
 from app.LLM.llm_factory import LLMFactory
 from app.LLM.memory import Memory
+from app.Tools.guide_me import GuideMeTool
 
 from app.RealtimeVoice.config import (
     RealtimeVoiceConfigurationError,
@@ -316,8 +317,113 @@ class FakeTTS:
         await on_audio("ZGVm")
         return VoiceSelection(voice_id="voice-1", name="Zara")
 
+    async def stream_incremental(self, inputs, on_audio):
+        text = " ".join([segment async for segment, _ in inputs])
+        return await self.stream(text, on_audio)
+
 
 class RealtimeVoicePipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_displayed_guide_speaks_after_ack_without_requesting_a_final_reply(self):
+        websocket = FakeWebSocket()
+        tts = FakeTTS()
+        pipeline = RealtimeVoicePipeline(
+            websocket=websocket, task_id="task-guide", chat_id="chat-guide",
+            settings=voice_settings(), tts=tts,
+        )
+        await pipeline.start()
+        self.addAsyncCleanup(pipeline.abort)
+
+        def call(call_id, text):
+            return {
+                "type": "function_call", "name": "guide_me", "id": f"fc_{call_id}",
+                "call_id": call_id,
+                "arguments": json.dumps({"caption": "Open File", "voice": {"text": text}}),
+            }
+
+        async def model_turn():
+            yield SimpleNamespace(type="response.completed", response=SimpleNamespace(
+                output=[call("call-guide", "Open the File menu."),
+                        call("call-duplicate", "This duplicate must stay silent.")],
+                status="completed", model="gpt-5.6-terra",
+            ))
+
+        rendering = asyncio.Event()
+        acknowledged = asyncio.Event()
+
+        async def render(**_kwargs):
+            rendering.set()
+            await acknowledged.wait()
+            return {"success": True, "status": "displayed"}
+
+        create = AsyncMock(return_value=FakeModelStream(model_turn()))
+        llm = SimpleNamespace(
+            model_name="gpt-5.6-terra", max_tokens=1024,
+            root_async_client=SimpleNamespace(responses=SimpleNamespace(create=create)),
+        )
+        guide = GuideMeTool("task-guide", "chat-guide")
+        guide.executor.execute = AsyncMock(side_effect=render)
+        invocation = asyncio.create_task(LLMFactory(memory=Memory()).aura_invoker(
+            system_prompt="Give one guide step.", llm=llm, query="Show me where File is.",
+            llm_provider="openai", agent_type="aura", tools=[guide.to_tool()], history=[],
+            voice_pipeline=pipeline,
+        ))
+        try:
+            await asyncio.wait_for(rendering.wait(), timeout=2)
+            self.assertEqual(tts.spoken, [])
+            acknowledged.set()
+            result = await asyncio.wait_for(invocation, timeout=2)
+        finally:
+            if not invocation.done():
+                invocation.cancel()
+            await asyncio.gather(invocation, return_exceptions=True)
+        await asyncio.wait_for(pipeline.close(), timeout=2)
+
+        create.assert_awaited_once()
+        guide.executor.execute.assert_awaited_once()
+        self.assertTrue(result["guide_step_displayed"])
+        self.assertEqual(result["output"], "")
+        self.assertEqual(tts.spoken, ["Open the File menu."])
+        self.assertTrue(result["intermediate_steps"][1]["tool_result"]["is_error"])
+        for frame in websocket.messages:
+            self.assertEqual(frame["payload"]["phase"], "tool")
+            self.assertEqual(frame["payload"]["source"], "aura_tool")
+            self.assertEqual(frame["payload"]["tool"], "guide_me")
+            self.assertEqual(frame["payload"]["tool_call_id"], "call-guide")
+
+    async def test_failed_or_unlisted_tool_is_silent_and_regular_reply_still_speaks(self):
+        websocket = FakeWebSocket()
+        tts = FakeTTS()
+        pipeline = RealtimeVoicePipeline(
+            websocket=websocket, task_id="task-1", chat_id="chat-1",
+            settings=voice_settings(), tts=tts,
+        )
+        await pipeline.start()
+        self.addAsyncCleanup(pipeline.abort)
+
+        guide = GuideMeTool("task-1", "chat-1")
+        guide.executor.execute = AsyncMock(return_value={"success": False, "status": "stale_capture"})
+        result = await LLMFactory._execute_native_tool_call({
+            "name": "guide_me", "tool_call_id": "failed",
+            "input": {"caption": "Open File", "voice": {"text": "Stale instruction."}},
+        }, {"guide_me": guide.to_tool()}, voice_pipeline=pipeline)
+        self.assertTrue(result["is_error"])
+
+        await pipeline.submit_tool_speech({
+            "name": "temperature", "tool_call_id": "unlisted",
+            "input": {"voice": {"text": "Unlisted instruction."}},
+        })
+        await pipeline.submit_tool_speech({"name": "guide_me", "input": {"caption": "Visual only"}})
+        await pipeline.handle_iteration({
+            "iteration": 1, "text": "<aura_voice_response>Open File to continue.</aura_voice_response>",
+            "has_tool_calls": False,
+        })
+        await asyncio.wait_for(pipeline.close(), timeout=2)
+
+        self.assertEqual(tts.spoken, ["Open File to continue."])
+        self.assertEqual(websocket.messages[0]["payload"]["source"], "aura_conversation")
+        self.assertEqual(websocket.messages[0]["payload"]["phase"], "final")
+        self.assertNotIn("tool_call_id", websocket.messages[0]["payload"])
+
     async def test_aura_streams_the_final_answer_after_tools_and_skips_intermediate_text(self):
         websocket = FakeWebSocket()
         socket = FakeElevenLabsSocket([{"is_final": True}])

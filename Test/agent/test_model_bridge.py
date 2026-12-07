@@ -1,7 +1,7 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from google.genai import types as gemini_types
 from openai.types.chat import ChatCompletionChunk
@@ -9,6 +9,7 @@ from openai.types.chat import ChatCompletionChunk
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel
 
+from app.Context.Store.memory import InMemoryContextStore
 from app.LLM.llm_factory import LLMFactory
 from app.LLM.memory import Memory
 from app.LLM.model_bridge.anthropic import anthropic_message_formater, invoke_anthropic_messages
@@ -25,7 +26,7 @@ from app.LLM.model_bridge.openai import (
     openai_message_formater,
     openai_response_formater,
 )
-from app.Types.agent_types import LLMConfig
+from app.Types.agent_types import LLMConfig, RecentInteraction
 
 
 HISTORY = [
@@ -270,12 +271,18 @@ class AuraInvokerTests(unittest.IsolatedAsyncioTestCase):
             tools=[tool],
             history=[],
             iteration_callback=iteration_callback,
+            recent_interactions=[],
         )
 
         self.assertEqual(result["output"], "Paris is 18C.")
         self.assertEqual(result["iterations"], 2)
         self.assertEqual(len(result["intermediate_steps"]), 1)
         self.assertEqual(result["usage"]["total_tokens"], 42)
+        first_user = next(
+            message for message in create.await_args_list[0].kwargs["messages"]
+            if message["role"] == "user"
+        )
+        self.assertTrue(first_user["content"][0]["text"].startswith("query: "))
         second_request = create.await_args_list[1].kwargs
         self.assertEqual(second_request["messages"][-1]["role"], "tool")
         self.assertEqual(
@@ -371,16 +378,26 @@ class AuraInvokerTests(unittest.IsolatedAsyncioTestCase):
         )
         factory = LLMFactory(memory=Memory())
 
-        result = await factory.aura_invoker(
-            system_prompt="Use tools when needed.",
-            llm=fake_llm,
-            query="Weather in Paris?",
-            llm_provider="openai",
-            agent_type="aura",
-            tools=[tool],
-            history=[],
-            reasoning_effort="low",
-        )
+        recent = [
+            RecentInteraction(user_message='Open "Display"', assistant_message="Open Settings.\nSelect Display."),
+            RecentInteraction(user_message="Earlier question", assistant_message="First … last."),
+        ]
+        history = [{"role": "user", "content": "Earlier message in this chat."}]
+        store = InMemoryContextStore()
+        with patch("app.LLM.llm_factory.context_store", store):
+            result = await factory.aura_invoker(
+                system_prompt="Use tools when needed.",
+                llm=fake_llm,
+                query="Weather in Paris?",
+                llm_provider="openai",
+                agent_type="aura",
+                tools=[tool],
+                history=history,
+                screenshot={"data": "abc", "capture_id": "capture-1"},
+                reasoning_effort="low",
+                task_id="recent-interactions-test",
+                recent_interactions=recent,
+            )
 
         self.assertEqual(result["output"], "Paris is 18C.")
         self.assertEqual(result["iterations"], 2)
@@ -393,11 +410,30 @@ class AuraInvokerTests(unittest.IsolatedAsyncioTestCase):
             for item in reversed(first_request["input"])
             if item.get("type") == "message" and item.get("role") == "user"
         )
-        self.assertEqual(user_input["content"][0]["type"], "input_text")
+        self.assertEqual(first_request["input"][0]["content"], [
+            {"type": "input_text", "text": "Earlier message in this chat."}
+        ])
+        block, screenshot_metadata, screenshot, _, query = user_input["content"]
+        header, entries = block["text"].split("\n\n", 1)
+        self.assertEqual(block["type"], "input_text")
+        self.assertEqual(header, "This are the past 10 **recent interactions across chats (oldest first)**")
+        self.assertIn("First … last.", entries)
+        self.assertEqual(json.loads(entries), [interaction.model_dump() for interaction in recent])
+        self.assertIn('"capture_id": "capture-1"', screenshot_metadata["text"])
+        self.assertEqual(screenshot["type"], "input_image")
+        self.assertTrue(query["text"].startswith("query: Weather in Paris?"))
+        snapshot = await store.get("recent-interactions-test:aura")
+        self.assertIsNotNone(snapshot)
+        self.assertNotIn(header, json.dumps(snapshot.canonical_messages))
         self.assertEqual(first_request["tools"][0]["name"], "weather")
         self.assertNotIn("function", first_request["tools"][0])
 
         second_input = create.await_args_list[1].kwargs["input"]
+        self.assertEqual(sum(
+            part.get("text", "").startswith(header)
+            for item in second_input if item.get("role") == "user"
+            for part in item["content"]
+        ), 1)
         self.assertTrue(
             any(item.get("type") == "reasoning" for item in second_input)
         )
@@ -408,6 +444,39 @@ class AuraInvokerTests(unittest.IsolatedAsyncioTestCase):
             item for item in second_input if item.get("type") == "function_call_output"
         )
         self.assertEqual(tool_output["call_id"], "call_weather")
+
+    async def test_context_limit_retries_with_current_chat_and_query_only(self):
+        final_response = SimpleNamespace(
+            model="gpt-4.1",
+            usage=None,
+            choices=[SimpleNamespace(
+                finish_reason="stop",
+                message=Dumpable({"role": "assistant", "content": "Open Settings."}),
+            )],
+        )
+        create = AsyncMock(side_effect=[ValueError("context_length_exceeded"), final_response])
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        llm = SimpleNamespace(model_name="gpt-4.1", max_tokens=1024, root_async_client=client)
+
+        result = await LLMFactory(memory=Memory()).aura_invoker(
+            system_prompt="Keep continuity.",
+            llm=llm,
+            query="Where should I go next?",
+            llm_provider="openai",
+            agent_type="aura",
+            history=[{"role": "user", "content": "Help me find Display settings."}],
+            recent_interactions=[RecentInteraction(user_message="Another chat", assistant_message="Background")],
+            compression_enabled=False,
+        )
+
+        self.assertEqual(result["output"], "Open Settings.")
+        first, second = (call.kwargs["messages"] for call in create.await_args_list)
+        self.assertEqual(first[:-1], second[:-1])
+        self.assertIn(
+            "This are the past 10 **recent interactions across chats (oldest first)**",
+            first[-1]["content"][0]["text"],
+        )
+        self.assertEqual(first[-1]["content"][1:], second[-1]["content"])
 
 
 class NativeSpeechStreamTests(unittest.IsolatedAsyncioTestCase):

@@ -1,5 +1,6 @@
 from pydantic import BaseModel, ConfigDict, model_validator, Field
 from typing import (
+    Annotated,
     Any,
     Dict,
     List,
@@ -11,7 +12,6 @@ from typing import (
     Union,
 )
 from enum import Enum
-
 
 class SystemInfo(BaseModel) :
     os: str = Field(..., description="Operating system name")
@@ -59,6 +59,15 @@ class MemoryContext(BaseModel):
 
     user: List[MemoryFileContext] = Field(default_factory=list)
     memory: List[MemoryFileContext] = Field(default_factory=list)
+
+
+class RecentInteraction(BaseModel):
+    """A completed user and assistant exchange sent with a task request."""
+
+    model_config = ConfigDict(strict=True)
+
+    user_message: str
+    assistant_message: str
 
 
 class AuraConfig(BaseModel):
@@ -481,6 +490,91 @@ class ReadFileToolInput(BaseModel):
     filePath: str = Field(..., description="Absolute path to the file or directory to read")
     offset: Optional[int] = Field(1, description="1-indexed. For text/docx/xlsx/csv: line number to start from. For pptx: slide number. Defaults to 1.")
     limit: Optional[int] = Field(2000, description="Max lines (or slides for pptx) to read. Defaults to 2000.")
+
+class ToolVoiceInput(BaseModel):
+    """Plain speech accepted by any tool enabled for Aura narration."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    text: str = Field(min_length=1, max_length=500, description="Plain text to speak aloud.")
+
+
+GuidePixel = Annotated[int, Field(strict=True, ge=0)]
+GuidePoint = Annotated[List[GuidePixel], Field(min_length=2, max_length=2)]
+GuideBounds = Annotated[List[GuidePixel], Field(min_length=4, max_length=4)]
+
+
+class GuideCircle(BaseModel):
+    """A circle centered on a target in screenshot pixels."""
+
+    model_config = ConfigDict(extra="forbid")
+    shape: Literal["circle"]
+    center: GuidePoint
+    radius: int = Field(strict=True, gt=0)
+
+
+class GuideBox(BaseModel):
+    """A rectangle defined by its top-left and bottom-right corners."""
+
+    model_config = ConfigDict(extra="forbid")
+    shape: Literal["box"]
+    bounds: GuideBounds = Field(
+        description="Screenshot pixels in [left, top, right, bottom] order."
+    )
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "GuideBox":
+        """Reject inverted or empty boxes."""
+        left, top, right, bottom = self.bounds
+        if left >= right or top >= bottom:
+            raise ValueError("Box bounds must have positive width and height")
+        return self
+
+
+class GuideArrow(BaseModel):
+    """An arrow from a source to a target, including drag destinations."""
+
+    model_config = ConfigDict(extra="forbid")
+    shape: Literal["arrow"]
+    start: GuidePoint = Field(alias="from")
+    end: GuidePoint = Field(alias="to")
+
+    @model_validator(mode="after")
+    def validate_endpoints(self) -> "GuideArrow":
+        """Require a direction for the arrow."""
+        if self.start == self.end:
+            raise ValueError("Arrow endpoints must differ")
+        return self
+
+
+class GuideMeToolInput(BaseModel):
+    """One visible instruction tied to a current screenshot when annotated."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    capture_id: Optional[str] = Field(
+        default=None, min_length=1, max_length=128,
+        description="Exact ID of the current screenshot. Required with annotations.",
+    )
+    annotations: List[Union[GuideCircle, GuideBox, GuideArrow]] = Field(
+        default_factory=list, max_length=4,
+        description="Shapes in screenshot pixels measured from the image's top-left corner.",
+    )
+    caption: Optional[str] = Field(
+        default=None, min_length=1, max_length=240,
+        description="Short visible instruction. Required without annotations. The client positions it.",
+    )
+    voice: Optional[ToolVoiceInput] = None
+
+    @model_validator(mode="after")
+    def validate_step(self) -> "GuideMeToolInput":
+        """Require a visible step and a screenshot reference for drawn shapes."""
+        if self.annotations and not self.capture_id:
+            raise ValueError("Annotations require a capture_id")
+        if not self.annotations and not self.caption:
+            raise ValueError("A caption is required when there are no annotations")
+        return self
+
 
 class ScreenshotToolInput(BaseModel):
     reason: Optional[str] = Field(None, description="Optional explanation for why the screenshot is needed")

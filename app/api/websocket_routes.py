@@ -3,9 +3,10 @@
 import asyncio
 import logging
 import uuid
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
+from pydantic import Field, TypeAdapter, ValidationError
 
 from app.Agents.agent import Agent
 from app.DB.Queries.user import get_user_by_auth0_id
@@ -19,6 +20,7 @@ from app.Types.agent_types import (
     LLMConfig,
     MemoryContext,
     OpenApplications,
+    RecentInteraction,
     SystemInfo,
 )
 from app.LLM.model_bridge.common import normalize_history
@@ -34,6 +36,9 @@ logger = logging.getLogger(__name__)
 ws_router = APIRouter()
 manager = ConnectionManager()
 llm_config = LLMConfig(provider="openai", model_name="gpt-5.6-luna")
+_RECENT_INTERACTIONS_ADAPTER = TypeAdapter(
+    Annotated[list[RecentInteraction], Field(max_length=10)]
+)
 
 
 def _truncate_screenshot_for_log(value, preview_length: int = 24):
@@ -230,6 +235,8 @@ async def websocket_endpoint(websocket: WebSocket):
             chat_id: str,
             query: str,
             compression_id: Optional[str] = None,
+            *,
+            recent_interactions: list[RecentInteraction],
         ) -> None:
             """Execute one admitted request and always perform terminal cleanup."""
 
@@ -394,6 +401,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     rate_limit_loop=rate_limit_loop,
                     aura_config=aura_config,
                     history=payload.get("messages", []),
+                    recent_interactions=recent_interactions,
                     attached_files=payload.get("attached_files", []),
                     attached_images=payload.get("attached_images", []),
                     screenshot=payload.get("screenshot"),
@@ -698,19 +706,40 @@ async def websocket_endpoint(websocket: WebSocket):
                     )
                     continue
 
+                recent_interactions = []
+                if msg_type == "task_request":
+                    try:
+                        recent_interactions = _RECENT_INTERACTIONS_ADAPTER.validate_python(
+                            payload.get("recent_interactions", [])
+                        )
+                    except ValidationError:
+                        await _send_error(
+                            websocket,
+                            task_id=task_id,
+                            chat_id=chat_id,
+                            error_code="INVALID_RECENT_INTERACTIONS",
+                            message=(
+                                "payload.recent_interactions must be an array of up to 10 entries "
+                                "with string user_message and assistant_message fields"
+                            ),
+                        )
+                        continue
+
                 runner_factory = (
                     lambda request=message,
                     current_task_id=task_id,
                     current_runtime_task_id=runtime_task_id,
                     current_chat_id=chat_id,
                     current_query=query,
-                    current_compression_id=compression_id: handle_query(
+                    current_compression_id=compression_id,
+                    current_recent_interactions=recent_interactions: handle_query(
                         request,
                         current_task_id,
                         current_runtime_task_id,
                         current_chat_id,
                         current_query,
                         current_compression_id,
+                        recent_interactions=current_recent_interactions,
                     )
                 )
 
