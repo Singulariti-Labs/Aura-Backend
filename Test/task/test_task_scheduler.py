@@ -3,6 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from app.Context.Store.memory import InMemoryContextStore
 from app.Task.TaskCoordinator.config import TaskCoordinatorSettings
 from app.Task.TaskCoordinator.memory import InMemoryTaskCoordinator
 from app.Task.TaskCoordinator.models import TaskStatus
@@ -210,3 +211,150 @@ class TaskSchedulerLifecycleTests(unittest.IsolatedAsyncioTestCase):
             running_task = self.runtime_manager.get_state("running").task
             release_running.set()
             await asyncio.wait_for(running_task, timeout=1)
+
+    async def test_cancelling_before_runner_starts_releases_slot_and_request(self):
+        first_entered = asyncio.Event()
+        second_started = asyncio.Event()
+        request_released = asyncio.Event()
+
+        async def first_runner():
+            first_entered.set()
+            return TaskStatus.COMPLETED
+
+        async def second_runner():
+            second_started.set()
+            return TaskStatus.COMPLETED
+
+        async def save_status(*, pool, task_id, status):
+            if task_id == "early" and status == TaskStatus.CANCELLED.value:
+                request_released.set()
+
+        with (
+            patch("app.Task.task_scheduler.create_task", new=AsyncMock()),
+            patch("app.Task.task_scheduler.update_task_status", side_effect=save_status),
+            patch("app.Task.task_scheduler.send_ws_message", new=AsyncMock()) as send,
+        ):
+            await self.scheduler.submit(
+                task_id="early", user_id="user-1", chat_id="chat-1", query="first",
+                websocket=self.websocket, pool=self.pool, runner_factory=first_runner,
+            )
+            await self.scheduler.submit(
+                task_id="next", user_id="user-1", chat_id="chat-2", query="second",
+                websocket=self.websocket, pool=self.pool, runner_factory=second_runner,
+            )
+            self.assertTrue(await self.scheduler.cancel("early", "user-1"))
+            await asyncio.wait_for(request_released.wait(), timeout=1)
+            await asyncio.wait_for(second_started.wait(), timeout=1)
+            self.assertFalse(first_entered.is_set())
+            self.assertIsNone(self.runtime_manager.get_state_or_none("early"))
+            self.assertIsNone(await self.coordinator.get_task("early"))
+            self.assertTrue(any(
+                call.kwargs["task_id"] == "early" and call.kwargs["payload"]["status"] == "cancelled"
+                for call in send.await_args_list
+            ))
+            await self.scheduler.finalize("next", TaskStatus.COMPLETED)
+
+    async def test_finalization_releases_context_and_promotes_even_if_status_write_stalls(self):
+        first_status_write = asyncio.Event()
+        release_status_write = asyncio.Event()
+        next_started = asyncio.Event()
+        next_release = asyncio.Event()
+        store = InMemoryContextStore()
+        await store.save("first-context", object())
+
+        async def first_runner():
+            return TaskStatus.COMPLETED
+
+        async def next_runner():
+            next_started.set()
+            await next_release.wait()
+            return TaskStatus.COMPLETED
+
+        async def save_status(*, pool, task_id, status):
+            if task_id == "first":
+                first_status_write.set()
+                await release_status_write.wait()
+                raise RuntimeError("status database unavailable")
+
+        with (
+            patch("app.Context.Store.factory.context_store", store),
+            patch("app.Task.task_scheduler.create_task", new=AsyncMock()),
+            patch("app.Task.task_scheduler.update_task_status", side_effect=save_status) as save,
+            patch("app.Task.task_scheduler.send_ws_message", new=AsyncMock()),
+        ):
+            await self.scheduler.submit(
+                task_id="first", user_id="user-1", chat_id="chat-1", query="first",
+                websocket=self.websocket, pool=self.pool, runner_factory=first_runner,
+            )
+            self.runtime_manager.register_context("first", "first-context")
+            await self.scheduler.submit(
+                task_id="next", user_id="user-1", chat_id="chat-2", query="second",
+                websocket=self.websocket, pool=self.pool, runner_factory=next_runner,
+            )
+            await asyncio.wait_for(first_status_write.wait(), timeout=1)
+            waiter = asyncio.create_task(self.scheduler.finalize("first", TaskStatus.COMPLETED))
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+
+            try:
+                await asyncio.wait_for(next_started.wait(), timeout=1)
+                self.assertIsNone(await store.get("first-context"))
+                self.assertIsNone(self.runtime_manager.get_state_or_none("first"))
+                self.assertIsNone(await self.coordinator.get_task("first"))
+            finally:
+                release_status_write.set()
+                next_release.set()
+
+            with self.assertLogs("app.Task.task_scheduler", level="ERROR"):
+                self.assertTrue(await self.scheduler.finalize("first", TaskStatus.COMPLETED))
+            self.assertEqual(
+                sum(call.kwargs["task_id"] == "first" for call in save.await_args_list), 1
+            )
+            await self.scheduler.finalize("next", TaskStatus.COMPLETED)
+
+    async def test_disconnect_releases_running_and_queued_tasks_while_status_writes_wait(self):
+        running_started = asyncio.Event()
+        both_writes_started = asyncio.Event()
+        release_writes = asyncio.Event()
+        cancelled_ids = set()
+
+        async def running_runner():
+            running_started.set()
+            await asyncio.Event().wait()
+
+        async def queued_runner():
+            self.fail("The queued task started after its client disconnected")
+
+        async def save_status(*, pool, task_id, status):
+            if status == TaskStatus.CANCELLED.value:
+                cancelled_ids.add(task_id)
+                if len(cancelled_ids) == 2:
+                    both_writes_started.set()
+                await release_writes.wait()
+
+        with (
+            patch("app.Task.task_scheduler.create_task", new=AsyncMock()),
+            patch("app.Task.task_scheduler.update_task_status", side_effect=save_status),
+            patch("app.Task.task_scheduler.send_ws_message", new=AsyncMock()),
+        ):
+            await self.scheduler.submit(
+                task_id="running", user_id="user-1", chat_id="chat-1", query="first",
+                websocket=self.websocket, pool=self.pool, runner_factory=running_runner,
+            )
+            await self.scheduler.submit(
+                task_id="queued", user_id="user-1", chat_id="chat-2", query="second",
+                websocket=self.websocket, pool=self.pool, runner_factory=queued_runner,
+            )
+            await asyncio.wait_for(running_started.wait(), timeout=1)
+            disconnect = asyncio.create_task(self.scheduler.disconnect(self.websocket))
+            try:
+                await asyncio.wait_for(both_writes_started.wait(), timeout=1)
+                self.assertEqual(cancelled_ids, {"running", "queued"})
+                self.assertEqual(self.runtime_manager.task_ids_for_websocket(self.websocket), ())
+                self.assertEqual(await self.coordinator.running_count(), 0)
+                self.assertEqual(await self.coordinator.queued_count(), 0)
+            finally:
+                release_writes.set()
+                await asyncio.wait_for(disconnect, timeout=1)

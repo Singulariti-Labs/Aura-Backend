@@ -13,9 +13,6 @@ from zoneinfo import ZoneInfo
 import json
 
 
-_sent_aura_thinking_batches: set[tuple[str, str, tuple[str, ...]]] = set()
-
-
 def format_reset_time(reset_at_utc: datetime, timezone_name: Optional[str] = None) -> str:
     """
     Formats a UTC reset timestamp for user-facing rate-limit messages.
@@ -182,11 +179,15 @@ def _should_send_aura_thinking(
     if len(batch_key) <= 1:
         return True
 
-    sent_key = (task_id, chat_id, batch_key)
-    if sent_key in _sent_aura_thinking_batches:
+    state = task_manager.get_state_or_none(task_id)
+    if state is None:
+        return True
+
+    sent_key = (chat_id, batch_key)
+    if sent_key in state.sent_thinking_batches:
         return False
 
-    _sent_aura_thinking_batches.add(sent_key)
+    state.sent_thinking_batches.add(sent_key)
     return True
 
 # MEMORY - WIP
