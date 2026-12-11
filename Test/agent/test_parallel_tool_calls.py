@@ -25,7 +25,6 @@ from app.Agentic_Tools.file_editor import FileEditor
 from app.helper import (
     _find_tool_call,
     _get_tool_call_id,
-    _sent_aura_thinking_batches,
     _should_send_aura_thinking,
 )
 from app.utils.tool_message_formatter import format_multimodal_tool_messages
@@ -668,7 +667,8 @@ class HelperToolCallMatchingTests(unittest.TestCase):
         self.assertEqual(_get_tool_call_id(selected), "toolu_second")
 
     def test_parallel_batch_aura_thinking_is_sent_only_once(self):
-        _sent_aura_thinking_batches.clear()
+        task_manager.create_task("task_1", websocket=None, pool=None)
+        self.addCleanup(task_manager.remove_task, "task_1")
         tool_calls = [
             {"id": "toolu_first", "name": "web_search"},
             {"id": "toolu_second", "name": "web_search"},
@@ -690,6 +690,16 @@ class HelperToolCallMatchingTests(unittest.TestCase):
 
         self.assertTrue(first)
         self.assertFalse(second)
+
+        state = task_manager.remove_task("task_1")
+        self.assertFalse(state.sent_thinking_batches)
+        task_manager.create_task("task_1", websocket=None, pool=None)
+        self.assertTrue(_should_send_aura_thinking(
+            task_id="task_1",
+            chat_id="chat_1",
+            message_type="aura_thinking",
+            tool_calls=tool_calls,
+        ))
 
 
 class ModelTokenLimitConfigTests(unittest.TestCase):

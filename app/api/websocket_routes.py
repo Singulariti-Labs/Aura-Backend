@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import uuid
-from typing import Annotated, Optional
+from typing import Annotated, Any, Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 from pydantic import Field, TypeAdapter, ValidationError
@@ -237,10 +237,9 @@ async def websocket_endpoint(websocket: WebSocket):
             compression_id: Optional[str] = None,
             *,
             recent_interactions: list[RecentInteraction],
-        ) -> None:
-            """Execute one admitted request and always perform terminal cleanup."""
+        ) -> TaskStatus:
+            """Execute one admitted request and report its outcome to the scheduler."""
 
-            terminal_status = TaskStatus.FAILED
             compression_only = message.get("type") == "compression"
             try:
                 payload = message["payload"]
@@ -322,7 +321,7 @@ async def websocket_endpoint(websocket: WebSocket):
                                 },
                             },
                         )
-                    return
+                    return TaskStatus.FAILED
 
                 sys_info_data = payload.get("system_info") or {}
                 system_info = SystemInfo(
@@ -347,8 +346,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         rate_limit_loop=rate_limit_loop,
                     )
                     await onboarding_agent.run()
-                    terminal_status = TaskStatus.COMPLETED
-                    return
+                    return TaskStatus.COMPLETED
 
                 current_llm_config, using_task_config = resolve_llm_config(
                     api_config=payload.get("api_config"),
@@ -421,10 +419,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     )
 
                 await agent.invoke()
-                terminal_status = TaskStatus.COMPLETED
+                return TaskStatus.COMPLETED
 
             except asyncio.CancelledError:
-                terminal_status = TaskStatus.CANCELLED
                 try:
                     if message.get("type") == "onboarding":
                         await _send_onboarding_error(
@@ -464,6 +461,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         "Client disconnected before cancellation status delivery",
                         exc_info=True,
                     )
+                return TaskStatus.CANCELLED
             except Exception as exc:
                 logger.exception("Task %s failed", task_id)
                 try:
@@ -492,22 +490,10 @@ async def websocket_endpoint(websocket: WebSocket):
                         "Client disconnected before task error delivery",
                         exc_info=True,
                     )
-            finally:
-                await task_scheduler.finalize(runtime_task_id, terminal_status)
+                return TaskStatus.FAILED
 
-        while True:
-            try:
-                message = await websocket.receive_json()
-            except ValueError:
-                await _send_error(
-                    websocket,
-                    task_id=None,
-                    chat_id=None,
-                    error_code="INVALID_JSON",
-                    message="Invalid JSON message",
-                )
-                continue
-
+        async def handle_message(message: Any) -> None:
+            """Dispatch a single frame so request data stays scoped to its task."""
             if not isinstance(message, dict):
                 await _send_error(
                     websocket,
@@ -516,7 +502,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     error_code="INVALID_MESSAGE",
                     message="WebSocket messages must be JSON objects",
                 )
-                continue
+                return
 
             msg_type = message.get("type")
             task_id = message.get("task_id")
@@ -544,7 +530,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             error_code="INVALID_COMPRESSION_ID",
                             message=str(exc),
                         )
-                        continue
+                        return
                     compression_id_was_supplied = True
 
                 compression_payload = message.get("payload")
@@ -557,7 +543,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         error_code="PAYLOAD_NOT_FOUND",
                         message="A compression payload is required",
                     )
-                    continue
+                    return
 
                 compression_trigger = compression_payload.get("trigger")
                 logger.debug(
@@ -580,7 +566,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         message="payload.range must be an object",
                         trigger_reason=str(compression_trigger or "manual"),
                     )
-                    continue
+                    return
 
                 compression_messages = compression_payload.get("messages")
                 if not isinstance(compression_messages, list):
@@ -593,7 +579,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         message="payload.messages must be an array",
                         trigger_reason=str(compression_trigger or "manual"),
                     )
-                    continue
+                    return
                 try:
                     normalized_compression_messages = normalize_history(
                         compression_messages
@@ -608,7 +594,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         message=str(exc),
                         trigger_reason=str(compression_trigger or "manual"),
                     )
-                    continue
+                    return
                 compression_payload["messages"] = normalized_compression_messages
 
             if msg_type in ("task_request", "boot_me", "compression", "onboarding"):
@@ -639,7 +625,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             error_code="MISSING_CHAT_ID",
                             message="A non-empty chat_id is required",
                         )
-                    continue
+                    return
 
                 if msg_type == "onboarding" and (
                     not isinstance(message.get("session_id"), str)
@@ -652,7 +638,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         error_code="MISSING_SESSION_ID",
                         message="A non-empty session_id is required for onboarding",
                     )
-                    continue
+                    return
 
                 payload = message.get("payload")
                 if not isinstance(payload, dict):
@@ -673,7 +659,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             error_code="PAYLOAD_NOT_FOUND",
                             message="A task request payload is required",
                         )
-                    continue
+                    return
 
                 query = payload.get("query")
                 if msg_type == "compression" and (
@@ -695,7 +681,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             error_code="MISSING_REQUIRED_FIELD",
                             message=str(exc),
                         )
-                        continue
+                        return
                 elif not isinstance(query, str) or not query.strip():
                     await _send_error(
                         websocket,
@@ -704,7 +690,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         error_code="MISSING_REQUIRED_FIELD",
                         message="A non-empty payload.query is required",
                     )
-                    continue
+                    return
 
                 recent_interactions = []
                 if msg_type == "task_request":
@@ -723,7 +709,7 @@ async def websocket_endpoint(websocket: WebSocket):
                                 "with string user_message and assistant_message fields"
                             ),
                         )
-                        continue
+                        return
 
                 runner_factory = (
                     lambda request=message,
@@ -793,7 +779,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             error_code="TASK_CREATION_FAILED",
                             message="The task could not be created",
                         )
-                    continue
+                    return
 
                 if not admission.accepted:
                     error_code, error_message = _admission_error(admission.reason)
@@ -828,7 +814,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             error_code=error_code,
                             message=error_message,
                         )
-                continue
+                return
 
             if not isinstance(task_id, str) or not task_id:
                 await _send_error(
@@ -838,7 +824,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     error_code="MISSING_TASK_ID",
                     message=f"task_id is required for message type {msg_type!r}",
                 )
-                continue
+                return
 
             control_task_id = task_id
             if msg_type in {"cancel", "pause", "resume"}:
@@ -856,7 +842,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             error_code="INVALID_COMPRESSION_ID",
                             message=str(exc),
                         )
-                        continue
+                        return
 
             handled = False
             if msg_type == "cancel":
@@ -885,7 +871,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         task_id,
                         (message.get("payload") or {}).get("tool_call_id"),
                     )
-                    continue
+                    return
             else:
                 await _send_error(
                     websocket,
@@ -894,7 +880,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     error_code="UNKNOWN_MESSAGE_TYPE",
                     message=f"Unknown message type: {msg_type}",
                 )
-                continue
+                return
 
             if not handled:
                 await _send_error(
@@ -905,8 +891,27 @@ async def websocket_endpoint(websocket: WebSocket):
                     message="Task was not found, is not active, or is not owned by you",
                 )
 
+        while True:
+            try:
+                message = await websocket.receive_json()
+            except ValueError:
+                await _send_error(
+                    websocket,
+                    task_id=None,
+                    chat_id=None,
+                    error_code="INVALID_JSON",
+                    message="Invalid JSON message",
+                )
+                continue
+            try:
+                await handle_message(message)
+            finally:
+                del message
+
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected: %s:%s", client_host, client_port)
     finally:
-        await task_scheduler.disconnect(websocket)
-        manager.disconnect(websocket)
+        try:
+            await task_scheduler.disconnect(websocket)
+        finally:
+            manager.disconnect(websocket)

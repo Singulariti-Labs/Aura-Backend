@@ -15,8 +15,10 @@ from typing import Any, Awaitable, Callable, Dict, Optional, Set
 from asyncpg import Pool
 from fastapi import WebSocket
 
+from app.Task.TaskCoordinator.models import TaskStatus
 
-TaskRunnerFactory = Callable[[], Awaitable[None]]
+
+TaskRunnerFactory = Callable[[], Awaitable[TaskStatus | None]]
 
 logger = logging.getLogger(__name__)
 
@@ -91,9 +93,11 @@ class TaskControlState:
         self._seq = 0
         self.paused = asyncio.Event()
         self.input_queue: asyncio.Queue = asyncio.Queue()
+        self.status_lock = asyncio.Lock()
         self.pending_tool_calls: Dict[str, PendingToolCall] = {}
         self.expired_tool_call_ids: Dict[str, float] = {}
         self.context_ids: Set[str] = set()
+        self.sent_thinking_batches: set[tuple[str, tuple[str, ...]]] = set()
         self.paused.set()
 
     def get_next_seq(self) -> int:
@@ -342,6 +346,7 @@ class TaskManager:
             name=f"agent-task:{task_id}",
         )
         state.task = task
+        state.runner_factory = None
         return task
 
     def set_task(self, task_id: str, task: asyncio.Task) -> None:
@@ -368,6 +373,8 @@ class TaskManager:
         state = self.tasks.get(task_id)
         if state is None:
             return False
+        if state.cancelled:
+            return True
         state.cancelled = True
         state.paused.set()
         state.cancel_pending_tool_calls(reason="task_cancelled")
@@ -478,6 +485,12 @@ class TaskManager:
             return None
 
         state.cancel_pending_tool_calls(reason="task_removed")
+        state.runner_factory = None
+        state.expired_tool_call_ids.clear()
+        state.sent_thinking_batches.clear()
+        while not state.input_queue.empty():
+            state.input_queue.get_nowait()
+            state.input_queue.task_done()
 
         if state.websocket is not None:
             websocket_key = id(state.websocket)

@@ -1,4 +1,5 @@
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -89,3 +90,43 @@ class TaskRequestRecentInteractionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(
             error["payload"]["error_code"] == "INVALID_RECENT_INTERACTIONS" for error in errors
         ))
+
+    async def test_idle_websocket_releases_the_completed_request(self):
+        class Request(dict):
+            pass
+
+        request_ref = None
+
+        async def receive_json():
+            nonlocal request_ref
+            if request_ref is not None:
+                self.assertIsNone(request_ref())
+                raise WebSocketDisconnect()
+            request = Request(
+                type="task_request",
+                chat_id="chat-1",
+                task_id="task-1",
+                payload={"query": "Describe the screen", "screenshot": {"data": "image"}},
+            )
+            request_ref = weakref.ref(request)
+            return request
+
+        async def submit(**request):
+            await request["runner_factory"]()
+            return SimpleNamespace(accepted=True)
+
+        websocket = SimpleNamespace(
+            client=None, query_params={"token": "test-token"}, receive_json=receive_json
+        )
+        with patch.multiple(
+            websocket_routes,
+            manager=SimpleNamespace(connect=AsyncMock(), disconnect=Mock()),
+            token_verifier=SimpleNamespace(verify=Mock(return_value={"sub": "user"})),
+            get_pool=AsyncMock(return_value=object()),
+            get_user_by_auth0_id=AsyncMock(return_value={"id": "user-1"}),
+            check_rate_limit_for_request=AsyncMock(return_value=SimpleNamespace(allowed=True)),
+            task_scheduler=SimpleNamespace(submit=submit, disconnect=AsyncMock()),
+            Agent=lambda **kwargs: SimpleNamespace(invoke=AsyncMock()),
+            send_ws_message=AsyncMock(),
+        ):
+            await websocket_routes.websocket_endpoint(websocket)
