@@ -10,9 +10,15 @@ class TaskCoordinator(ABC):
     """Coordinate chat ownership, admission limits, and pending work.
 
     Implementations must make every mutating method atomic. The in-memory
-    version uses an asyncio lock; a future Redis implementation should use
-    Redis transactions or Lua scripts while preserving this contract.
+    version uses an asyncio lock; the Redis implementation uses
+    Lua scripts while preserving this contract.
     """
+
+    async def start(self, scheduler) -> None:
+        """Start optional coordination services."""
+
+    async def close(self) -> None:
+        """Release optional coordination resources."""
 
     @abstractmethod
     async def submit_task(

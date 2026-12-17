@@ -83,6 +83,7 @@ class TaskControlState:
         self.user_id = user_id
         self.chat_id = chat_id
         self.runner_factory = runner_factory
+        self.awaiting_promotion = False
         self.emit_status = emit_status
         self.compression_trigger = compression_trigger
         self.client_task_id = client_task_id

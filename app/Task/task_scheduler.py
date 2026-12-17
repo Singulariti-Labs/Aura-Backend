@@ -33,8 +33,7 @@ class TaskScheduler:
     """Admit, queue, execute, and clean up tasks in one server process.
 
     The scheduler is deliberately backend-neutral. It depends only on the
-    ``TaskCoordinator`` contract, so a future Redis coordinator can replace the
-    in-memory implementation without changing WebSocket or agent code.
+    ``TaskCoordinator`` contract, with local runners and WebSockets for either backend.
     """
 
     def __init__(
@@ -99,6 +98,7 @@ class TaskScheduler:
             await self._start_promoted(finish_result.promoted_task_ids)
             raise
 
+        state.awaiting_promotion = admission.status == TaskStatus.QUEUED
         try:
             async with state.status_lock:
                 await create_task(
@@ -241,8 +241,8 @@ class TaskScheduler:
 
         state = self.runtime_manager.get_state_or_none(task_id)
         if state is None:
-            await self.finalize(task_id, TaskStatus.CANCELLED)
-            return True
+            # A Redis reservation may belong to another worker.
+            return False
 
         if metadata.status == TaskStatus.QUEUED or state.task is None:
             state.cancelled = True
@@ -339,6 +339,9 @@ class TaskScheduler:
                 self._schedule_finalization(task_id, TaskStatus.CANCELLED)
                 continue
 
+            if not state.awaiting_promotion:
+                continue
+            state.awaiting_promotion = False
             async with state.status_lock:
                 if not self._can_start_promoted(task_id, state):
                     continue
